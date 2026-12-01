@@ -45,7 +45,9 @@ class _DispatcherSettings:
     stale_timeout_seconds: int
     reconcile_orphans: bool
     default_assignee: Optional[str]
-    max_in_progress_per_profile: Optional[int]
+    # Positive int or {profile: cap} mapping; see resolve_per_profile_cap.
+    max_in_progress_per_profile: Any
+    group_caps: Optional[dict] = None
 
 
 def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:
@@ -106,6 +108,9 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         logger.info("kanban dispatcher: default_assignee=%r (unassigned ready tasks "
                     "will route to this profile)", default_assignee)
 
+    from hermes_cli.kanban_fleet_caps import fleet_caps
+    fleet_per_profile, fleet_group_caps = fleet_caps()
+
     return _DispatcherSettings(
         interval=interval,
         max_spawn=max_spawn,
@@ -118,7 +123,8 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         default_assignee=default_assignee,
         # Per-profile concurrency cap: no single profile's local model / API
         # quota / browser pool gets overwhelmed by a fan-out.
-        max_in_progress_per_profile=_positive_int_setting(kanban_cfg, "max_in_progress_per_profile"),
+        max_in_progress_per_profile=fleet_per_profile,
+        group_caps=fleet_group_caps,
     )
 
 
@@ -202,6 +208,7 @@ class _KanbanDispatcher:
         self.settings = settings
         self.disabled_corrupt_boards: dict[str, tuple[tuple[str, int | None, int | None], float]] = {}
         self._cap_read_warned = False
+        self.group_seed: dict[str, int] = {}
 
     def refresh_caps(self, load_config) -> None:
         """Re-read the concurrency caps so a config edit applies on the next tick.
@@ -249,7 +256,10 @@ class _KanbanDispatcher:
         return (resolved, stat.st_mtime_ns, stat.st_size)
 
     def is_corrupt_board_db_error(self, exc: Exception) -> bool:
-        if isinstance(exc, _kbc().KanbanDbCorruptError):
+        # A schema-less husk is the same operator problem as corruption: the
+        # board must not be dispatched into until a human decides, and the
+        # fingerprint/quarantine below lifts as soon as the file changes.
+        if isinstance(exc, (_kbc().KanbanDbCorruptError, _kbc().KanbanDbHuskError)):
             return True
         return isinstance(exc, sqlite3.DatabaseError) and any(m in str(exc).lower() for m in _CORRUPT_DB_MARKERS)
 
@@ -281,6 +291,7 @@ class _KanbanDispatcher:
         if not self._quarantine_lifted(slug, fingerprint):
             return None
         kwargs = {k: v for k, v in asdict(self.settings).items() if k != "interval"}
+        kwargs["group_seed"] = self.group_seed
         try:
             # No explicit init_db(): connect() runs the migration once per
             # process (see the matching note in the notifier collector).
@@ -297,12 +308,12 @@ class _KanbanDispatcher:
             if self.is_corrupt_board_db_error(exc):
                 self.disabled_corrupt_boards[slug] = (fingerprint, time.monotonic())
                 logger.error(
-                    "kanban dispatcher: board %s database %s is not a valid "
-                    "SQLite database; pausing dispatch for this board until "
-                    "the file changes, the gateway restarts, or the "
-                    "quarantine timer expires. Move or restore the file, "
-                    "then run `hermes kanban init` if you need a fresh board.",
-                    slug, fingerprint[0],
+                    "kanban dispatcher: board %s database %s cannot be opened (%s); "
+                    "pausing dispatch for this board until the file changes, the "
+                    "gateway restarts, or the quarantine timer expires. Move or "
+                    "restore the file, then run `hermes kanban init` if you need a "
+                    "fresh board.",
+                    slug, fingerprint[0], exc,
                 )
                 return None
             logger.exception("kanban dispatcher: tick failed on board %s", slug)
@@ -314,7 +325,33 @@ class _KanbanDispatcher:
 
     def tick_once(self) -> list[tuple[str, Optional[object]]]:
         """Run one dispatch_once per board. Returns (slug, result) pairs."""
-        return [(slug, self.tick_once_for_board(slug)) for slug in self._board_slugs()]
+        from hermes_cli.kanban_router_seed import group_seeds
+        self.group_seed = group_seeds(self.settings.group_caps)
+        return [(slug, self.tick_once_for_board(slug)) for slug in self._boards_by_urgency()]
+
+    def _boards_by_urgency(self) -> list:
+        """Boards whose best ready card ranks first go first, so a shared slot is not taken by an
+        earlier board's lower-priority card. A board that cannot be read keeps its place at the end."""
+        from hermes_cli import kanban_db as _kb
+
+        def best(slug: str) -> tuple:
+            conn = None
+            try:
+                with _kb.pin_first_board_resolution():
+                    conn = _kbc().connect(board=slug)
+                row = conn.execute(
+                    "SELECT priority, created_at FROM tasks WHERE status = 'ready' AND claim_lock IS NULL "
+                    "ORDER BY priority DESC, created_at ASC LIMIT 1").fetchone()
+                return (0, -int(row["priority"] or 0), int(row["created_at"] or 0)) if row else (1, 0, 0)
+            except Exception:
+                return (2, 0, 0)
+            finally:
+                if conn is not None:
+                    with contextlib.suppress(Exception):
+                        conn.close()
+
+        slugs = self._board_slugs()
+        return sorted(slugs, key=best)
 
     def ready_nonempty(self) -> bool:
         """Is there a ready+assigned+unclaimed task on ANY board the dispatcher would spawn for?
@@ -357,6 +394,8 @@ class _KanbanDispatcher:
             return 0
         attempted = 0
         successes = 0
+        started = time.monotonic()
+        per_board: list[tuple[str, float]] = []
         from hermes_cli import kanban_db as _kb
         with _default_profile_secret_scope(), _kb.pin_first_board_resolution():
             for slug in self._board_slugs():
@@ -365,6 +404,7 @@ class _KanbanDispatcher:
                 # The decomposer connects with no board kwarg. Pin the board for this context only: an
                 # env pin is process-wide, so for the whole aux-LLM call every gateway turn, kanban tool
                 # and spawned subprocess that names no board would resolve this one instead.
+                board_started = time.monotonic()
                 with scoped_current_board(slug):
                     try:
                         triage_ids = _decomp.list_triage_ids()
@@ -376,6 +416,18 @@ class _KanbanDispatcher:
                             break
                         attempted += 1
                         successes += self._decompose_one(_decomp, slug, tid)
+                        per_board.append((slug, time.monotonic() - board_started))
+                        board_started = time.monotonic()
+        if attempted:
+            # The tick's period is 60s PLUS this work, so a slow aux call here
+            # surfaces as a long gap between dispatch lines. One line per tick
+            # that did anything, with the boards that cost more than a second.
+            slow = sorted({s for s, secs in per_board if secs >= 1.0})
+            logger.info(
+                "kanban auto-decompose: %d attempted, %d decomposed in %.1fs%s",
+                attempted, successes, time.monotonic() - started,
+                f" (slow boards: {', '.join(slow)})" if slow else "",
+            )
         return successes
 
     @staticmethod
@@ -433,9 +485,10 @@ def _log_spawn_results(results: Optional[list]) -> bool:
             # Quiet by default: an idle gateway stays silent.
             logger.info(
                 "kanban dispatcher [%s]: spawned=%d reclaimed=%d "
-                "crashed=%d timed_out=%d promoted=%d auto_blocked=%d",
+                "crashed=%d interrupted=%d timed_out=%d promoted=%d auto_blocked=%d",
                 slug, len(res.spawned), res.reclaimed,
                 len(res.crashed) if hasattr(res.crashed, "__len__") else 0,
+                len(getattr(res, "interrupted", []) or []),
                 len(res.timed_out) if hasattr(res.timed_out, "__len__") else 0,
                 res.promoted,
                 len(res.auto_blocked) if hasattr(res.auto_blocked, "__len__") else 0,

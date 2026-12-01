@@ -205,6 +205,24 @@ def _profile_author() -> str:
     return current_profile_name("user") or "user"
 
 
+def _persisted_active_board() -> str:
+    """The board a human sees with no ``--board``: the ``current`` pointer.
+
+    Deliberately ignores the scoped ``--board`` override that
+    :func:`kanban_db.get_current_board` honours, so a create can compare "where
+    did this land" against "what is on screen".
+    """
+    try:
+        f = kb.current_board_path()
+        raw = f.read_text(encoding="utf-8-sig").strip() if f.exists() else ""
+    except OSError:
+        return kb.DEFAULT_BOARD
+    try:
+        return kb._normalize_board_slug(raw) or kb.DEFAULT_BOARD
+    except ValueError:
+        return kb.DEFAULT_BOARD
+
+
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
@@ -360,6 +378,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if max_retries is not None and max_retries < 1:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
                     "use 1 to trip on the first failure.", 2)
+    write_board = kb.get_current_board()
     with kbc.connect_closing() as conn:
         task_id = kb.create_task(
             conn, title=args.title, body=body, assignee=args.assignee,
@@ -382,7 +401,15 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         _print_json(_task_to_dict(task))
     else:
-        print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
+        print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'}, board={write_board})")
+        # A card filed onto a board the human is not looking at is the failure this
+        # card exists for: it is durable, `show` finds it, and the board view never
+        # lists it. Say where it went instead of letting it look vanished.
+        active_board = _persisted_active_board()
+        if write_board != active_board:
+            print(f"\n⚠  filed on board {write_board!r} ({kb.kanban_db_path(board=write_board)}), "
+                  f"but the active board is {active_board!r}. "
+                  f"`hermes kanban boards switch {write_board}` to see it.", file=sys.stderr)
         # Warn only for ready+assigned tasks that would sit without a dispatcher (triage/todo idle
         # by design, unassigned can't dispatch); skipped under --json so stdout stays parseable.
         if task.status == "ready" and task.assignee:
@@ -624,6 +651,33 @@ def _rows_by_task(conn, table: str, ids: list[str]) -> dict[str, list]:
     for row in conn.execute(f"SELECT * FROM {table} WHERE task_id IN ({placeholders}) ORDER BY id", tuple(ids)):
         by.setdefault(row["task_id"], []).append(row)
     return by
+
+
+def _cmd_claim_check(args: argparse.Namespace) -> int:
+    """Step 0 preflight: is this subject already in flight on another card or an open PR?
+
+    Exit 3 when claimed, so a shell preflight can gate on it (`... claim-check t_x || exit 0`),
+    0 when clear, 2 when the check itself could not run.
+    """
+    from hermes_cli.kanban_claims import claim_check
+
+    try:
+        with kbc.connect_closing() as conn:
+            if args.task_id and kb.get_task(conn, args.task_id) is None:
+                return _err(f"no such task: {args.task_id}")
+            payload = claim_check(
+                conn, task_id=args.task_id, repo=args.repo, branch=args.branch,
+                files=args.files or [], check_github=not args.no_github,
+                role=getattr(args, "role", None))
+    except Exception as exc:  # a broken preflight must not look like a clear board
+        return _err(f"claim check failed: {exc}")
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        gh = payload.get("github") or {}
+        reach = ("github " + gh.get("note", "skipped")) if gh else "github skipped"
+        print(f"{payload['verdict']}: {payload['reason']}  [{reach}]")
+    return 3 if payload["verdict"] == "claimed" else 0   # "overlapping" is a signal, not a stop
 
 
 def _cmd_diagnostics(args: argparse.Namespace) -> int:
@@ -1244,6 +1298,81 @@ def _cmd_log(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_model_usage(args: argparse.Namespace) -> int:
+    """Which model served each run: one card, a weekly local share, or the override audit."""
+    from hermes_cli import kanban_model_usage as kmu
+
+    boards = getattr(args, "boards", None)
+    task_id = getattr(args, "task_id", None)
+
+    if getattr(args, "reconcile", False):
+        # Writing the served model onto each run row is the only part of this command
+        # that touches the board; everything else is a read of the profile stores.
+        written, errors = kmu.reconcile_boards(
+            boards, since=int(time.time() - int(args.days) * 86400))
+        for err in errors:
+            print(f"kanban: reconcile failed on {err}", file=sys.stderr)
+        print(f"reconciled {written} run row(s) with their served model")
+        return 1 if errors else 0
+
+    if getattr(args, "audit", False):
+        lanes = args.lanes.split(",") if getattr(args, "lanes", None) else None
+        pins = kmu.audit_overrides(boards=boards, lanes=lanes)
+        if _json_out(args, pins):
+            return 0
+        scope = f"{', '.join(lanes)}" if lanes else "every non-reviewer lane"
+        if not pins:
+            print(f"no pins away from the lane default on {scope}")
+            return 0
+        unexplained = [p for p in pins if p["unexplained"]]
+        print(f"{len(pins)} card(s) pinned away from their lane default ({scope}), "
+              f"{len(unexplained)} with no time-sensitivity reason recorded:")
+        for p in sorted(pins, key=lambda p: (p["assignee"], p["board"], p["task_id"])):
+            flag = "UNEXPLAINED" if p["unexplained"] else f"reason={p['reason']}"
+            print(f"  {p['board']:9s} {p['task_id']}  {p['assignee']:13s} "
+                  f"{p['pinned']:26s} ({p['status']:9s}) {flag}")
+            print(f"      {p['title'][:96]}")
+        return 0
+
+    if task_id:
+        rows = kmu.attribute_boards(boards, task_id=task_id)
+        if _json_out(args, [{
+            "board": a.board, "task_id": a.task_id, "run_id": a.run_id,
+            "lane": a.assignee or a.profile, "outcome": a.outcome,
+            "session_id": a.session_id, "requested": a.requested,
+            "request_source": a.request_source,
+            "served": [vars(s) for s in a.served],
+            "model": a.model, "model_class": a.model_class,
+            "fell_back": a.fell_back, "started_at": a.started_at,
+        } for a in rows]):
+            return 0
+        if not rows:
+            print(f"(no runs recorded for {task_id})")
+            return 0
+        for a in sorted(rows, key=lambda a: a.started_at):
+            print(f"{a.board}  {a.task_id}  run {a.run_id}  lane={a.assignee or a.profile}  "
+                  f"{a.outcome or '(running)'}  {_fmt_ts(a.started_at)}")
+            print(f"  requested  {a.requested or '(unknown)'}  ({a.request_source})")
+            if not a.served:
+                reason = ("no session id on the attempt" if not a.session_id
+                          else "session not found in the profile store (pruned?)")
+                print(f"  served     (unattributed: {reason})")
+                continue
+            for s in sorted(a.served, key=lambda s: -s.calls):
+                label = f"{s.model}  [{s.model_class}]"
+                print(f"  served     {label:52s} {s.calls:5d} calls")
+            if a.fell_back:
+                print(f"  ⚠ fell back: asked for {a.requested or 'another model'}, "
+                      f"also served by {', '.join(sorted(set(a.mix) - {a.requested}))}")
+        return 0
+
+    rep = kmu.report(days=int(args.days), boards=boards)
+    if _json_out(args, rep):
+        return 0
+    print(kmu.format_report(rep))
+    return 0
+
+
 def _cmd_runs(args: argparse.Namespace) -> int:
     """Show attempt history for a task."""
     rsk, rc = _run_state_kwargs(args, "runs")
@@ -1256,14 +1385,20 @@ def _cmd_runs(args: argparse.Namespace) -> int:
     if not runs:
         print(f"(no runs yet for {args.task_id})")
         return 0
-    print(f"{'#':3s}  {'OUTCOME':12s}  {'PROFILE':16s}  {'ELAPSED':>8s}  STARTED")
+    print(f"{'#':3s}  {'OUTCOME':12s}  {'PROFILE':16s}  {'ELAPSED':>8s}  {'SERVED':22s}  STARTED")
     for i, r in enumerate(runs, 1):
         end = r.ended_at or int(time.time())
         # Clamp to 0 so NTP backward-jumps don't print negative durations.
         elapsed = max(0, end - r.started_at)
         el = f"{elapsed}s" if elapsed < 60 else f"{elapsed // 60}m" if elapsed < 3600 else f"{elapsed / 3600:.1f}h"
         outcome = r.outcome or ("(running)" if not r.ended_at else r.status)
-        print(f"{i:3d}  {outcome:12s}  {(r.profile or '-'):16s}  {el:>8s}  {_fmt_ts(r.started_at)}")
+        # A run served by something other than what it asked for is marked, so a
+        # fallback is visible without opening the profile store.
+        served = r.served_model or "-"
+        if r.served_model and r.requested_model and r.served_model != r.requested_model:
+            served = f"{served} != {r.requested_model}"
+        print(f"{i:3d}  {outcome:12s}  {(r.profile or '-'):16s}  {el:>8s}  "
+              f"{served[:38]:22s}  {_fmt_ts(r.started_at)}")
         if r.summary:
             print(f"     → {r.summary.splitlines()[0][:100]}")
         if r.error:
@@ -1352,6 +1487,7 @@ _HANDLERS = {
     "assign": _cmd_assign, "set-model": _cmd_set_model,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
+    "claim-check": _cmd_claim_check,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
@@ -1362,6 +1498,7 @@ _HANDLERS = {
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,
+    "model-usage": _cmd_model_usage,
     "assignees": _cmd_assignees, "notify-subscribe": _cmd_notify_subscribe,
     "notify-list": _cmd_notify_list, "notify-unsubscribe": _cmd_notify_unsubscribe,
     "context": _cmd_context, "specify": _cmd_specify, "decompose": _cmd_decompose,
