@@ -117,14 +117,24 @@ class TestVoiceLiveTurnNote:
         yield session
         server._sessions.pop("sid", None)
 
-    def test_live_surface_recorded_and_noted_with_spoken_context(self, busy_session):
-        """The persisted row is the user's words; the transcript window reaches the model only."""
-        server._methods["prompt.submit"](
-            "r1", {"session_id": "sid", "text": "what's the weather", "queued": True, "surface": "voice-live",
-                   "voice_context": "Voice assistant: Hi\nUser: what's the weather"})
+    def _submit(self, rid, **params):
+        return server._methods["prompt.submit"](
+            rid, {"session_id": "sid", "text": "what's the weather", "queued": True, **params})
 
-        assert busy_session["client_surface"] == "voice-live"
-        note = server._hud_surface_note(busy_session)
+    def _queued_mode(self, session):
+        """This submit's own committed mode, from the envelope it queued (never a session field)."""
+        from gateway.session_surface import turn_mode_from_committed
+        return turn_mode_from_committed(session.get("queued_prompt", {}).get("mode_v1"))
+
+    def test_live_surface_is_recorded_on_the_turn_and_noted_with_spoken_context(self, busy_session):
+        """The persisted row is the user's words; the transcript window reaches the model only."""
+        self._submit("r1", surface="voice-live",
+                     voice_context="Voice assistant: Hi\nUser: what's the weather")
+
+        mode = self._queued_mode(busy_session)
+        assert mode.mode == "voice"
+        assert "client_surface" not in busy_session and "voice_live_context" not in busy_session
+        note = server._hud_surface_note(mode, busy_session["agent"])
         assert note.startswith(voice_live.VOICE_LIVE_TURN_NOTE)
         assert "User: what's the weather" in note
 
@@ -136,15 +146,17 @@ class TestVoiceLiveTurnNote:
         assert note.startswith(voice_live.VOICE_LIVE_TURN_NOTE)
 
     def test_voice_context_ignored_off_the_live_surface(self, busy_session):
-        server._methods["prompt.submit"](
-            "r1", {"session_id": "sid", "text": "x", "queued": True, "voice_context": "User: smuggled"})
+        self._submit("r1", voice_context="User: smuggled")
 
-        assert busy_session["voice_live_context"] == ""
-        assert server._hud_surface_note(busy_session) == ""
+        mode = self._queued_mode(busy_session)
+        assert mode.mode == "text" and mode.voice_context == ""
+        assert server._hud_surface_note(mode, busy_session["agent"]) == ""
 
-    def test_plain_window_submit_clears_the_live_surface(self, busy_session):
-        server._methods["prompt.submit"]("r1", {"session_id": "sid", "text": "x", "queued": True, "surface": "voice-live"})
-        server._methods["prompt.submit"]("r2", {"session_id": "sid", "text": "y", "queued": True})
+    def test_plain_window_submit_after_a_live_one_is_text(self, busy_session):
+        self._submit("r1", surface="voice-live")
+        busy_session.pop("queued_prompt", None)
+        self._submit("r2")
 
-        assert busy_session["client_surface"] == ""
-        assert server._hud_surface_note(busy_session) == ""
+        mode = self._queued_mode(busy_session)
+        assert mode.mode == "text"
+        assert server._hud_surface_note(mode, busy_session["agent"]) == ""
