@@ -49,7 +49,14 @@ def terminal_backend_unavailable_reason() -> Optional[str]:
     return _last_unavailable_reason
 
 
-_VERCEL_SANDBOX_DEFAULT_CWD = "/vercel/sandbox"
+# Where a vercel_sandbox terminal call starts when it omits workdir: the sandbox's OWN home ("~"),
+# never a literal. The stock image (vercel/sandbox/universal, Ubuntu 26.04) has working directory and
+# HOME /vercel; /vercel/sandbox does not exist, so a hardcoded default wrapped every command in
+# `cd /vercel/sandbox` and it died with exit 126. VercelSandboxEnvironment expands "~" to the
+# sandbox's detected HOME (_attach_fresh_sandbox), so this follows whatever image is configured.
+# A profile that explicitly sets terminal.cwd: /vercel/sandbox still works: the backend maps the
+# legacy literal (DEFAULT_VERCEL_CWD in tools/environments/vercel_sandbox.py) to the real workspace root.
+_VERCEL_SANDBOX_DEFAULT_CWD = "~"
 _SUPPORTED_VERCEL_RUNTIMES = ("node24", "node22", "python3.13")
 
 # Config -> kwargs shapers, driven by (out_key, config_key, default) tables. The container table's
@@ -61,6 +68,8 @@ _RESOURCE_KEYS = (("cpu", "container_cpu", 1), ("memory", "container_memory", 51
 _CONTAINER_KEYS = (
     ("container_cpu", 1), ("container_memory", 5120), ("container_disk", 51200),
     ("container_persistent", True), ("modal_mode", "auto"), ("vercel_runtime", ""), ("vercel_image", ""),
+    ("vercel_setup_script", ""), ("vercel_setup_timeout", 300), ("vercel_snapshot_expiration", "1d"),
+    ("vercel_execution_time_limit", "45m"),
     ("docker_volumes", []), ("docker_mount_cwd_to_workspace", False), ("docker_forward_env", []),
     ("docker_env", {}), ("docker_run_as_host_user", False), ("docker_extra_args", []),
     ("docker_shm_size", "1g"), ("docker_network", True), ("docker_persist_across_processes", True),
@@ -191,7 +200,11 @@ _SANDBOX_ROWS = {
                 lambda cc, kw: {"cpu": int(kw["cpu"])}),
     "vercel_sandbox": (lambda: importlib.import_module("terminal_backends.vercel_sandbox").VercelSandboxEnvironment,
                        False, lambda cc, kw: {"runtime": cc.get("vercel_runtime") or None,
-                                       "image": cc.get("vercel_image") or None}),
+                                       "image": cc.get("vercel_image") or None,
+                                       "setup_script": cc.get("vercel_setup_script") or None,
+                                       "setup_timeout": cc.get("vercel_setup_timeout", 300),
+                                       "snapshot_expiration": cc.get("vercel_snapshot_expiration"),
+                                       "execution_time_limit": cc.get("vercel_execution_time_limit")}),
 }
 
 
