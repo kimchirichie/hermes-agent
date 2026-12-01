@@ -168,6 +168,8 @@ def live_instructions(live: Optional[dict[str, Any]] = None) -> str:
         extra = _read_instructions_file(file_path)
     if not extra:
         extra = str(section.get("instructions") or "").strip()
+    if extra and voice_chat_mode() == SOPHON_LIVE_MODE:
+        return extra  # Sophon ships its own delegate rules; the GPT-Live wrapper suppresses its tool call
     return f"{LIVE_PERSONA}\n\n{extra}" if extra else LIVE_PERSONA
 
 
