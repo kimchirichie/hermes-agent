@@ -14,6 +14,7 @@ import { requestRoute } from '@/store/recovery-requests'
 import { $voiceLiveStatus, selectedVoiceChatMode, setVoiceChatMode } from '@/store/voice-live'
 
 const VOICE_SETTINGS_ROUTE = '/settings?tab=config:voice&full=1'
+
 /**
  * Which engine the next voice conversation mounts: the chained
  * speech-to-text → Hermes → speech loop, or GPT-Live delegating to Hermes.
@@ -34,14 +35,15 @@ export function VoiceEngineRows({ disabled }: { disabled: boolean }) {
     return null
   }
 
-  const liveAvailable = status.available
+  const gptAvailable = status.gptLiveAvailable
+  const sophonAvailable = status.sophonLiveAvailable
 
   return (
     <>
       <DropdownMenuLabel>{c.voiceEngine}</DropdownMenuLabel>
       <DropdownMenuRadioGroup
         onValueChange={value => {
-          if (value !== 'chained' && value !== 'gpt-live') {
+          if (value !== 'chained' && value !== 'gpt-live' && value !== 'sophon-live') {
             return
           }
 
@@ -53,11 +55,24 @@ export function VoiceEngineRows({ disabled }: { disabled: boolean }) {
         <DropdownMenuRadioItem className={dropdownMenuRow} disabled={disabled} value="chained">
           {c.voiceEngineChained}
         </DropdownMenuRadioItem>
-        <DropdownMenuRadioItem className={dropdownMenuRow} disabled={disabled || !liveAvailable} value="gpt-live">
-          {c.voiceEngineLive}
+        <DropdownMenuRadioItem className={dropdownMenuRow} disabled={disabled || !gptAvailable} value="gpt-live">
+          <span className="flex min-w-0 flex-col">
+            <span>{c.voiceEngineLive}</span>
+            {gptAvailable ? null : (
+              <span className="text-muted-foreground truncate text-xs">{c.voiceEngineLiveNeedsKey}</span>
+            )}
+          </span>
+        </DropdownMenuRadioItem>
+        <DropdownMenuRadioItem className={dropdownMenuRow} disabled={disabled || !sophonAvailable} value="sophon-live">
+          <span className="flex min-w-0 flex-col">
+            <span>{c.voiceEngineSophon}</span>
+            {sophonAvailable ? null : (
+              <span className="text-muted-foreground truncate text-xs">{c.voiceEngineSophonNeedsUrl}</span>
+            )}
+          </span>
         </DropdownMenuRadioItem>
       </DropdownMenuRadioGroup>
-      {liveAvailable ? null : (
+      {gptAvailable && sophonAvailable ? null : (
         <DropdownMenuItem
           className={dropdownMenuRow}
           onSelect={() => {
@@ -68,7 +83,7 @@ export function VoiceEngineRows({ disabled }: { disabled: boolean }) {
           <span className="flex min-w-0 flex-col">
             <span>{t.settings.subpages.voiceConversation}</span>
             <span className="text-muted-foreground truncate text-xs">
-              {status.reason ?? c.voiceEngineLiveNeedsKey}
+              {status.reason ?? (gptAvailable ? c.voiceEngineSophonNeedsUrl : c.voiceEngineLiveNeedsKey)}
             </span>
           </span>
         </DropdownMenuItem>
@@ -86,7 +101,11 @@ export function useVoiceEngineName(): null | string {
     return null
   }
 
-  return selectedVoiceChatMode(status) === 'gpt-live'
-    ? t.composer.voiceEngineLiveShort
-    : t.composer.voiceEngineChainedShort
+  const mode = selectedVoiceChatMode(status)
+
+  if (mode === 'sophon-live') {
+    return t.composer.voiceEngineSophonShort
+  }
+
+  return mode === 'gpt-live' ? t.composer.voiceEngineLiveShort : t.composer.voiceEngineChainedShort
 }
