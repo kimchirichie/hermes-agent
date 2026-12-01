@@ -19,12 +19,14 @@ import { hermesApi } from '@/hermes'
  * https://developers.openai.com/api/docs/guides/live-delegation
  */
 
-export type VoiceChatMode = 'chained' | 'gpt-live'
+export type VoiceChatMode = 'chained' | 'gpt-live' | 'sophon-live'
 
 export interface VoiceLiveStatus {
   mode: VoiceChatMode
   available: boolean
+  gptLiveAvailable: boolean
   reason: null | string
+  sophonLiveAvailable: boolean
   model: string
   voice: string
 }
@@ -89,9 +91,13 @@ export async function fetchVoiceLiveStatus(): Promise<null | VoiceLiveStatus> {
       return null
     }
 
+    const mode: VoiceChatMode = response.mode === 'gpt-live' || response.mode === 'sophon-live' ? response.mode : 'chained'
+
     return {
       available: Boolean(response.available),
-      mode: response.mode === 'gpt-live' ? 'gpt-live' : 'chained',
+      gptLiveAvailable: Boolean((response as { gpt_live_available?: boolean }).gpt_live_available ?? response.available),
+      mode,
+      sophonLiveAvailable: Boolean((response as { sophon_live_available?: boolean }).sophon_live_available),
       model: response.model,
       reason: response.reason ?? null,
       voice: response.voice
@@ -476,6 +482,19 @@ export class VoiceLiveSession {
         delegation_id: delegationId,
         event_id: this.nextEventId('say'),
         type: 'session.commentary.append'
+      })
+    }
+  }
+
+  /** Silent reference for later questions: `thinking.append` is never read aloud on arrival
+   *  but the voice may answer from it. Keyed to the delegation that produced it. */
+  reference(delegationId: null | string, content: string): void {
+    for (const chunk of chunkForCommentary(content)) {
+      this.send({
+        content: `[reference, do not speak unless asked] ${chunk}`,
+        delegation_id: delegationId,
+        event_id: this.nextEventId('ref'),
+        type: 'session.thinking.append'
       })
     }
   }
