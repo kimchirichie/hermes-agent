@@ -55,3 +55,17 @@ def test_gpt_live_still_needs_its_key(monkeypatch):
         assert "OpenAI API key" in str(e)
     else:
         raise AssertionError("expected ValueError")
+
+
+def test_each_engine_gets_its_own_persona(monkeypatch, tmp_path):
+    gpt_file, sophon_file = tmp_path / "gpt.md", tmp_path / "sophon.md"
+    gpt_file.write_text("GPT PERSONA")
+    sophon_file.write_text("SOPHON PERSONA")
+    voice = {"gpt_live": {"instructions_file": str(gpt_file)}, "sophon_live": {"instructions_file": str(sophon_file)}}
+
+    _cfg(monkeypatch, {**voice, "voice_chat_mode": "gpt-live"})
+    text = vl.live_instructions()
+    assert "GPT PERSONA" in text and "SOPHON PERSONA" not in text and vl.LIVE_PERSONA in text
+
+    _cfg(monkeypatch, {**voice, "voice_chat_mode": "sophon-live"})
+    assert vl.live_instructions() == "SOPHON PERSONA"
