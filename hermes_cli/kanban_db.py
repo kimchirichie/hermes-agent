@@ -326,6 +326,13 @@ def _resolve_rate_limit_cooldown_seconds() -> int:
     return _env_int("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS)
 
 
+def _claim_dedupe_enabled() -> bool:
+    """Cross-card claim dedupe (``kanban.claim_dedupe`` / ``HERMES_KANBAN_CLAIM_DEDUPE``)."""
+    from hermes_cli.kanban_claims import dedupe_enabled
+
+    return dedupe_enabled()
+
+
 # --- Paths ---
 
 DEFAULT_BOARD = "default"
@@ -700,9 +707,20 @@ class Run:
     summary: Optional[str]
     metadata: Optional[dict]
     error: Optional[str]
+    # What the run was ACTUALLY served (hermes_cli.kanban_model_usage.reconcile).
+    # NULL until reconciled, or when the attempt never reached an owner. A run whose
+    # served_model differs from the lane default is a fallback, which the board
+    # cannot otherwise show.
+    served_model: Optional[str] = None
+    served_class: Optional[str] = None
+    served_provider: Optional[str] = None
+    served_base_url: Optional[str] = None
+    served_mix: Optional[dict] = None
+    requested_model: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Run:
+        keys = row.keys()
         return cls(
             **{
                 col: _lossy_text(row[col]) for col in (
@@ -713,6 +731,13 @@ class Run:
             **{col: _to_epoch(row[col]) for col in ("claim_expires", "last_heartbeat_at", "ended_at")},
             id=int(row["id"]), started_at=_to_epoch(row["started_at"]) or 0,
             metadata=_json_or(_lossy_text(row["metadata"])),
+            # Pre-migration boards lack the served_* columns entirely.
+            **{col: (_lossy_text(row[col]) if col in keys else None) for col in (
+                "served_model", "served_class", "served_provider", "served_base_url",
+                "requested_model",
+            )},
+            served_mix=_json_or(_lossy_text(row["served_mix"]))
+            if "served_mix" in keys else None,
         )
 
 
@@ -1199,6 +1224,31 @@ def create_task(
 
     now = int(time.time())
 
+    # One change, one lane (2026-11-05: one gate.yml edit became six cards and three PRs).
+    # A lane's sandbox cannot see another lane's unmerged branch, so the subject is judged here,
+    # from the board: if an open card in this card's lane already holds the same branch or file,
+    # the existing card becomes a parent. Nothing is refused and no work is lost — the card
+    # waits in todo, auto-promotes when the holder finishes, and says why meanwhile. A filer who
+    # means it passes the parent itself, or writes ``overlap: allowed`` for a parallel fix in the
+    # same file; a shared branch is never excused.
+    claim_gate: Optional[dict] = None
+    if _claim_dedupe_enabled():
+        try:
+            from hermes_cli import kanban_claims as _claims
+
+            claims = _claims.extract_claims(title, body, branch_name=branch_name)
+            conflicts = _claims.find_conflicts(
+                conn, claims, _claims.card_role(assignee, title),
+                already_gated_by=parents,
+                allow_file_overlap=_claims.overlaps_allowed(body),
+            )
+            if conflicts:
+                holders = tuple(dict.fromkeys(c.task_id for c in conflicts))[:3]
+                parents = tuple(dict.fromkeys((*parents, *holders)))
+                claim_gate = {"reason": _claims.reason_line(conflicts), "holders": list(holders)}
+        except Exception:  # a claim bug must never block the board
+            _log.debug("claim dedupe skipped for %r", title, exc_info=True)
+
     # Only persistent kinds inherit the board ``default_workdir``: a scratch
     # task inheriting it would point cleanup at the user's source tree.
     if workspace_path is None and project_repo is None and workspace_kind in {"dir", "worktree"}:
@@ -1266,6 +1316,8 @@ def create_task(
                         "provider_override": provider_override,
                     },
                 )
+                if claim_gate:
+                    _append_event(conn, task_id, "claim_conflict", claim_gate)
                 if task_status == "blocked":
                     _append_event(
                         conn,
@@ -3366,6 +3418,29 @@ def _prior_reviewer(conn: sqlite3.Connection, task_id: str):
     changes_event = _latest_event(conn, task_id, "changes_requested", changes_run["id"])
     reviewer = _json_dict(_row_get(changes_event, "payload")).get("reviewer")
     return reviewer if isinstance(reviewer, str) and reviewer.strip() else False
+
+
+def review_awaits_human(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True when the card's latest review handoff asks for a HUMAN verdict.
+
+    A handoff that names no reviewer leaves the card assigned to the implementer that
+    asked for it. The review lane must not claim that card: dispatching it asks the
+    implementer to review its own work, and when the profile cannot load the
+    ``sdlc-review`` skill the lane forces, the spawn dies before its first turn and
+    burns the card's retry budget on a handoff that had already delivered. A named
+    reviewer reassigns the card (``request_review``), so it stays dispatchable.
+    """
+    event = _latest_event(conn, task_id, "review_requested")
+    if event is None:
+        return False
+    payload = _json_dict(_row_get(event, "payload"))
+    if _nonblank_str(payload.get("reviewer")):
+        return False
+    implementer = _canonical_assignee(_nonblank_str(payload.get("implementer")))
+    if implementer is None:
+        return False  # no provenance: never guess a self-review into existence
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return implementer == _canonical_assignee(_nonblank_str(_row_get(row, "assignee")))
 
 
 def _nonblank_str(value: Any) -> Optional[str]:
