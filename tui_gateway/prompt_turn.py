@@ -10,6 +10,7 @@ post-turn follow-ups (queued prompt, goal continuation, notifications).
 from __future__ import annotations
 
 import dataclasses
+from typing import Any
 
 from tui_gateway import user_device_sidecar
 
@@ -470,6 +471,8 @@ def _run_post_turn_followups(
     steer = result.get("pending_steer") if isinstance(result, dict) else None
     if isinstance(steer, str) and steer.strip():
         with session["history_lock"]:
+            # A leftover steer carries no mode of its own (it was a mid-turn correction, not a
+            # fresh delegation): it drains as MODE=text, never as the surface that ran before it.
             _enqueue_prompt(session, steer, session.get("transport"))
     if _drain_queued_prompt(rid, sid, session):
         return
@@ -531,6 +534,8 @@ class _TurnRun:
     prompt_text: str = ""
     marker_key: str = ""
     receipt_attempted: bool = False
+    # This turn's mode, set by the entry that started it; never read from the session.
+    mode: Any = None
 
 
 def _adopt_out_of_band_turns(session: dict) -> None:
@@ -765,14 +770,17 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
     from agent.notification_presentation import event_presentation_muted
     if not event_presentation_muted("message.delta", sid):
         st.tts_queue, st.thinking_started = _start_turn_voice()
-    # Per-turn API-message notes: barge mid-speech, reactions, HUD surface (per-turn state
-    # that must not touch the byte-stable system prompt).
+    # Per-turn API-message notes: barge mid-speech, reactions, the app-set MODE header and surface
+    # note (per-turn state that must not touch the byte-stable system prompt). The mode rides the
+    # turn (``st.mode``), never the session: a synthesized turn is MODE=text whatever ran before it.
     from speech.synthesis.streaming import SPEECH_INTERRUPTED_NOTE, take_speech_interrupted
     if take_speech_interrupted():
         run_message = _prepend_note(run_message, SPEECH_INTERRUPTED_NOTE)
     run_message = _prepend_note(run_message, _pending_reaction_notes(session))
-    agent._voice_turn_pending = bool(session.pop("voice_turn", False))  # auxiliary.voice_chat route
-    return prompt, _prepend_note(run_message, _hud_surface_note(session)), cols, streamer
+    # This turn's app-set MODE stamp, the first line of the model input; the compose seam reads it.
+    agent._turn_mode_header = st.mode.header
+    agent._voice_turn_pending = bool(st.mode.voice_turn)  # auxiliary.voice_chat route
+    return prompt, _prepend_note(run_message, _hud_surface_note(st.mode, agent)), cols, streamer
 
 
 def _invoke_agent(
@@ -996,6 +1004,15 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     receipt = _persisted_turn_receipt(st, raw, status)
     if _is_bot_mode_session(session):
         raw = _bot_mode_delivery_text(raw, successful=status == "complete")
+    # A MODE=text turn never goes out in the voice format (DONE/FAILED/NOT CONFIRMED first line,
+    # bare --- divider): the delivered copy is rewritten once, while the stored row keeps the
+    # model's text as written (the same rule the silence marker follows).
+    from gateway.response_filters import enforce_turn_mode_reply, _log_turn_mode_rewrite
+    _mode = getattr(st, "mode", None)
+    _delivered = enforce_turn_mode_reply(raw, _mode.mode if _mode is not None else "text")
+    if _delivered != raw:
+        _log_turn_mode_rewrite("tui message.complete", raw, _delivered)
+        raw = _delivered
     payload = {"text": raw, "usage": _get_usage(agent), "status": status, **_pause_mark(session, status)}
     if receipt:
         payload["persisted_turn"] = receipt
@@ -1173,7 +1190,13 @@ def _run_prompt_submit(
     display_metadata: dict | None = None, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None,
     terminal_callback: Callable[[dict[str, Any]], None] | None = None,
-    turn_author: dict | None = None, report_ownership_refusal: bool = True) -> bool:
+    turn_author: dict | None = None, report_ownership_refusal: bool = True,
+    mode: Any = None) -> bool:
+    """Run one turn. ``mode`` is THIS turn's mode (``gateway.session_surface.TurnMode``), passed by
+    every entry that starts a turn from its own facts: a CLIENT ``prompt.submit`` passes its surface,
+    and every synthesized entry (crash auto-continue, queued drain, goal continuation, loop tick,
+    heartbeat, notification, compute-host child) passes ``None``, which is MODE=text. The session
+    never remembers a surface or a voice transcript, so a turn cannot inherit an earlier mode."""
     # Every dispatch binds the session's own row (session_key, real source) before the turn writes:
     # the synthesized turns that enter here directly (crash auto-continue, queued-prompt drain,
     # wake-ups) bypass prompt.submit's persist, and a row-less turn is otherwise materialized by
@@ -1224,6 +1247,10 @@ def _run_prompt_submit(
         st = _TurnRun(
             session["agent"], session.pop("one_turn_model_restore", None), terminal_callback,
             receipt_committed=terminal_callback is None)
+        st.mode = mode
+        if st.mode is None:
+            from gateway.session_surface import turn_mode as _turn_mode
+            st.mode = _turn_mode()
         st.marker_key = _record_turn_marker(session, text, auto_continue=terminal_callback is None,
             notification_category=(display_metadata or {}).get("notification_category"))
         goal_followup = None

@@ -1,16 +1,25 @@
-"""Per-turn client surface (floating HUD, live voice) carried through canonical admission.
+"""Per-turn client surface (floating HUD, live voice) and turn MODE, carried through admission.
 
 A surface is a fact about ONE turn, never about the session: the same session alternates
 between the app window, the HUD and a spoken delegation. It is committed with the admission
 row and reaches the model as a note on the user message (api_content sidecar), so the
 persisted user row stays the words the user typed and the frozen system prefix is untouched.
 
+The turn MODE is the same kind of fact. Two labels, set only by the app seam and never by
+either model: a turn is MODE=voice only when it came from a live voice delegation (the
+``voice-live`` surface); every other turn (typed, cron wrapper, background result, goal
+continuation, loop tick, queued drain, steered or out-of-band message) is MODE=text. The
+stamp is the FIRST line of the model input, so the latest turn alone decides the reply
+format and no session memory of earlier turns can carry a format over.
+
 ``client`` is the label the submitting connection announced (``client.capabilities``), stamped by
 the owner, never sent on ``prompt.submit``. It is attribution only: no note, route or permission
 reads it, so a client-only commit reaches the model exactly as no surface does.
 """
+import dataclasses
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import Any, Optional
 
 from gateway.session_client import client_problem, normalized_client
 from persistence.core.errors import AuthorityRefusal
@@ -19,6 +28,64 @@ SURFACES = frozenset({'hud', 'voice-live'})
 _VOICE_CONTEXT_LIMIT = 6000
 _SUBMIT_FIELDS = ('surface', 'voice_context', 'interrupted', 'voice_turn')
 _surface_turn = ContextVar('surface_turn', default=None)
+
+
+@dataclasses.dataclass(frozen=True)
+class TurnMode:
+    """The mode of ONE turn: ``voice`` for a live voice delegation, ``text`` for everything else.
+
+    Built by every entry point that starts a turn, from that entry's own facts, and never from
+    the session's remembered values. ``voice_turn`` stays the spoken-turn ROUTE marker
+    (``auxiliary.voice_chat``); it does not decide the reply format, because a turn only carries
+    the voice note when its surface is ``voice-live``.
+    """
+
+    surface: str = ''
+    voice_context: str = ''
+    voice_turn: bool = False
+
+    @property
+    def mode(self) -> str:
+        return 'voice' if self.surface == 'voice-live' else 'text'
+
+    @property
+    def header(self) -> str:
+        """The app-set first line of this turn's model input."""
+        return f'[MODE={self.mode}]'
+
+    def committed(self) -> dict:
+        """This mode as the committed ``surface_v1`` shape the admission validator accepts."""
+        committed = {}
+        if self.surface:
+            committed['surface'] = self.surface
+        if self.voice_context:
+            committed['voice_context'] = self.voice_context
+        if self.voice_turn:
+            committed['voice_turn'] = True
+        return committed
+
+
+def turn_mode(surface: Any = '', voice_context: Any = '', voice_turn: Any = False) -> TurnMode:
+    """This turn's mode from the entry point's own fields: an unknown surface is text, and the
+    spoken transcript only rides a live-voice turn, keeping its NEWEST characters."""
+    surface = surface if surface in SURFACES else ''
+    context = voice_context if surface == 'voice-live' and isinstance(voice_context, str) else ''
+    return TurnMode(surface=surface, voice_context=context[-_VOICE_CONTEXT_LIMIT:] if context else '',
+                    voice_turn=voice_turn is True)
+
+
+def turn_mode_from_committed(committed) -> TurnMode:
+    """This turn's mode from a committed ``surface_v1`` (``{}``/``None`` is MODE=text)."""
+    committed = committed if isinstance(committed, dict) else {}
+    return turn_mode(committed.get('surface'), committed.get('voice_context'), committed.get('voice_turn'))
+
+
+def surface_turn_mode() -> TurnMode:
+    """The mode of the admission executing on this thread, from its committed surface alone.
+
+    A turn with no committed surface (a typed turn, a synthesized turn, a cron wrapper) is
+    MODE=text: the mode never comes from a session's remembered values."""
+    return turn_mode_from_committed(_surface_turn.get())
 
 
 def submit_surface_fields(params):
@@ -46,7 +113,8 @@ def admit_surface(params):
     if surface:
         committed['surface'] = surface
     if context:
-        committed['voice_context'] = context[:_VOICE_CONTEXT_LIMIT]
+        # The newest characters: the transcript's latest line is the intent that wins.
+        committed['voice_context'] = context[-_VOICE_CONTEXT_LIMIT:]
     if interrupted:
         committed['interrupted'] = True
     if voice_turn:
@@ -119,11 +187,18 @@ def surface_turn_note(agent):
     return surface_note(committed, getattr(agent, 'valid_tool_names', None))
 
 
+def surface_turn_header() -> str:
+    """The MODE stamp of the admission executing on this thread (``[MODE=text]`` when none)."""
+    return surface_turn_mode().header
+
+
 def arm_surface_turn(agent, notes=(), voice_turn=False):
     """Project the executing admission's surface onto the agent's one-turn inputs, the same way in
-    process and in a managed worker: the ``auxiliary.voice_chat`` marker and the must-deliver notes
-    that ride the current user message (never the system prompt). Assigned unconditionally so a
-    reused agent never replays a stale note or route."""
+    process and in a managed worker: the ``auxiliary.voice_chat`` marker, this turn's app-set MODE
+    header, and the must-deliver notes that ride the current user message (never the system prompt).
+    Assigned unconditionally so a reused agent never replays a stale note, route or mode."""
+    mode = surface_turn_mode()
     agent._voice_turn_pending = bool(voice_turn) or surface_voice_turn()
+    agent._turn_mode_header = mode.header
     agent._gateway_turn_context_notes = '\n\n'.join(
         note for note in (*notes, surface_turn_note(agent)) if note)

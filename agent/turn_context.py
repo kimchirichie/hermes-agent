@@ -125,18 +125,43 @@ def compose_multimodal_context_part(
     return "\n\n".join(injections) if injections else None
 
 
+def _turn_mode_header(agent: Any) -> str:
+    """This turn's app-set MODE stamp: the first line of the model input.
+
+    Set by the entry that started the turn (``gateway.session_surface.arm_surface_turn``, the
+    TUI turn thread). A turn nothing armed reads the executing admission's own committed
+    surface, and no admission at all is text, so a missing stamp fails to TEXT rather than to
+    whatever mode ran before it."""
+    header = getattr(agent, "_turn_mode_header", "") or ""
+    if isinstance(header, str) and header.startswith("[MODE="):
+        return header
+    try:
+        from gateway.session_surface import surface_turn_mode
+        return surface_turn_mode().header
+    except Exception:
+        return "[MODE=text]"
+
+
 def compose_user_api_content(
-    content: Any, ext_prefetch_cache: str, plugin_user_context: str
+    content: Any, ext_prefetch_cache: str, plugin_user_context: str, *, header: str = ""
 ) -> Optional[str]:
     """Compose the API-bound content of the current turn's string user message.
 
     Single source for the ``api_content`` sidecar and the wire bytes so they never drift
     (what turn N sends is what turn N+1 replays). ``None`` when nothing is injected or the
-    content is not a string (list content takes the text-part path)."""
+    content is not a string (list content takes the text-part path).
+
+    ``header`` is this turn's app-set mode stamp (``[MODE=voice]`` / ``[MODE=text]``): it is
+    the FIRST line of the model input, so the latest turn alone decides the reply format and
+    no earlier turn's format can carry over. It rides ``api_content`` only, never the durable
+    row, so the transcript keeps the words the person sent."""
     if not isinstance(content, str):
         return None
     injection = compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)
-    return None if injection is None else content + "\n\n" + injection
+    body = content + "\n\n" + injection if injection else content
+    if header:
+        return header + "\n\n" + body
+    return None if injection is None else body
 
 
 def substitute_api_content(api_msg: dict[str, Any]) -> Optional[str]:
@@ -1124,6 +1149,8 @@ def _stamp_api_content_sidecar(
     live_content = _turn_user_msg.get("content")
     from agent.session_persistence import _persist_lock, durable_user_row_content
     # Match the row the flush wrote (persist override = clean transcript), not the live bytes.
+    # No mode header here: the stamp is wire-only (``build_api_messages``), so the stored sidecar
+    # and its history replay never carry a mode and no earlier turn's format can ride forward.
     durable_content, _api_content = durable_user_row_content(
         agent, _turn_user_msg, live_content,
         compose_user_api_content(live_content or "", ext_prefetch_cache, plugin_user_context),
@@ -1182,6 +1209,8 @@ def _append_multimodal_context(
     if _mm_ctx:
         _stamp_typed_ask_once(agent, turn_user_msg)
     # A stamp means injected context landed on the parts (here or as gateway notes): backfill either way.
+    # The MODE header is deliberately NOT inserted here: it is wire-only (build_api_messages), so a
+    # durable row never carries an earlier turn's mode into this one.
     appended = append_notes_to_multimodal_content(turn_user_msg.get("content"), _mm_ctx)
     if not appended and typed_ask_text(turn_user_msg) is None:
         return
@@ -1516,14 +1545,23 @@ def build_api_messages(
         # Inject ephemeral context (memory prefetch + pre_llm_call user hooks)
         # at API time only; `messages` is untouched beyond the api_content stamp.
         if msg is current_turn_message and msg.get("role") == "user":
+            # This turn's app-set MODE stamp is the FIRST line of the model input, on every turn.
+            # Wire-only (never the stored sidecar or the durable row), so history replay carries no
+            # mode and the LATEST message alone decides the reply format.
+            _mode_header = _turn_mode_header(agent)
             if isinstance(_api_content, str) and _api_content:
                 # Reuse the prologue's stamp so sidecar and wire cannot drift
                 # and every pass this turn sends identical bytes.
-                api_msg["content"] = _api_content
+                api_msg["content"] = _mode_header + "\n\n" + _api_content
+            elif isinstance(api_msg, dict) and isinstance(api_msg.get("content"), list):
+                # Multimodal: list content takes no string sidecar, so the MODE stamp goes
+                # on as a leading text part of THIS request only (never a durable row).
+                api_msg["content"] = [{"type": "text", "text": _mode_header}, *api_msg["content"]]
             else:
                 # Callers that bypass the prologue stamping: compose live.
                 _composed = compose_user_api_content(
-                    api_msg.get("content", ""), ext_prefetch_cache, plugin_user_context
+                    api_msg.get("content", ""), ext_prefetch_cache, plugin_user_context,
+                    header=_mode_header,
                 )
                 if _composed is not None:
                     api_msg["content"] = _composed

@@ -184,6 +184,16 @@ class GatewayTurnPersistenceMixin:
             if automatic_notices_allowed(source):
                 response = _normalize_empty_agent_response(agent_result, response, history_len=len(history))
             response = _sanitize_gateway_final_response(source.platform, response)
+            # A MODE=text turn never goes out in the voice format (DONE/FAILED/NOT CONFIRMED
+            # first line, bare --- divider). Rewritten once, before delivery; the persisted row
+            # keeps the model's text as written. The mode is THIS turn's, from its own committed
+            # surface, never the session's remembered one.
+            from gateway.response_filters import _log_turn_mode_rewrite, enforce_turn_mode_reply
+            from gateway.session_surface import surface_turn_mode
+            _rewritten = enforce_turn_mode_reply(response, surface_turn_mode().mode)
+            if _rewritten != response:
+                _log_turn_mode_rewrite("gateway final delivery", response, _rewritten)
+                response = _rewritten
 
         # The agent thread already updated the contextvar; propagate to SessionEntry + _save() only
         # if the binding still points at the session this run was launched against.
