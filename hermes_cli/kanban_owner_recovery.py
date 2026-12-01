@@ -231,9 +231,19 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
     lost reads as a protocol violation. The owner's ``worker_lost`` evidence outranks it: the
     turn never finished, so it books as a crash and charges the breaker, and the
     protocol-violation streak (which reads the persisted payload) does not count it.
+
+    An attempt that died WITH its owner is not a crash at all (see
+    :func:`owner_interrupted_attempt`): it books ``interrupted`` so the card keeps its retry
+    budget and cannot trip the breaker over a gateway restart.
     """
     lost = _latest_run_event(conn, task_id, "worker_lost")
     note = owner_attempt_note(conn, task_id, lost)
+    if owner_interrupted_attempt(conn, task_id, lost=lost, exit_code=dead.code):
+        dead.interrupted = True
+        dead.event_kind = "interrupted"
+        dead.protocol_violation = False
+        dead.event_payload.pop("protocol_violation", None)
+        dead.event_payload["interrupted"] = True
     if not note:
         return
     dead.event_payload["attempt_note"] = note
@@ -252,6 +262,52 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
     from hermes_cli.kanban_db_dispatch import WORKER_OUTPUT_SEP
     head, sep, output = dead.error_text.partition(WORKER_OUTPUT_SEP)
     dead.error_text = f"{head} [{note}]{sep}{output}"
+
+
+def owner_interrupted_attempt(conn, task_id, *, lost=None, exit_code=None) -> bool:
+    """True when the attempt died WITH its owner instead of failing on its own work.
+
+    Owner-side proofs, all durable in the board, checked strongest first:
+
+      * the owner process named by the receipt is gone, or its pid number now belongs to another
+        process (the gateway died: SIGKILL, OOM, launchd teardown, a restart that did not park);
+      * the worker recorded the interrupted exit (130): its own turn was stopped, which only a
+        stop from the owner produces;
+      * the owner settled the admission ``interrupted`` AND the worker named no failing exit
+        (never reported one, or exited 0). The settlement alone is NOT attribution: the owner
+        writes ``interrupted`` for any attempt whose turn ends without a result, and a worker
+        that died on its own work takes the owner's turn down with it, so it settles exactly the
+        same way. Reading that settlement as "the owner died" booked such attempts
+        ``interrupted``, which never charges ``consecutive_failures`` — the same card was then
+        respawned on every dispatcher tick, forever, while ``crashed=0`` hid it.
+
+    All three still need an owner record (``worker_lost`` or a settled admission): a dead pid
+    alone is not attribution. A worker that died under a still-live owner on its own non-zero
+    exit is NOT this — it keeps its ``crashed`` booking and the retry budget it deserves. Called
+    from the reclaim path, where a death of unknown cause is booked.
+    """
+    from hermes_cli.turn_exit import INTERRUPTED_EXIT_CODE
+    receipt = _owner_receipt(conn, task_id)
+    if receipt is None:
+        return False
+    admission = _admission_row(receipt)
+    settled = admission is not None and admission[0] == 'terminal' and admission[1] == 'interrupted'
+    if lost is None:
+        lost = _latest_run_event(conn, task_id, 'worker_lost')
+    if not settled and not lost:
+        # No owner record of the attempt: an ordinary dead worker, not an owner death.
+        return False
+    if exit_code is not None and int(exit_code) not in (0, INTERRUPTED_EXIT_CODE):
+        # The attempt recorded a failing exit of its own. That is the card's own verdict, and it
+        # outranks a dead owner: a gateway that restarts between the failure and the reclaim must
+        # not launder a card that keeps failing on its own configuration into "interrupted", which
+        # never charges ``consecutive_failures`` and so loops the card every tick forever.
+        return False
+    if _owner_process_gone(receipt):
+        return True
+    if exit_code is not None and int(exit_code) == INTERRUPTED_EXIT_CODE:
+        return True
+    return settled and (exit_code is None or int(exit_code) == 0)
 
 
 def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
@@ -294,6 +350,22 @@ def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
     the dispatcher's own worker, or the owner-side interpreter ``worker_bound`` recorded under
     that claim — ``session_kanban._record_worker_result`` writes the interpreter's pid, never the
     spawned submitter's ``tasks.worker_pid``."""
+    return _managed_run_result(conn, task_id, worker_pid, claim_lock).get("exit_code")
+
+
+def managed_run_preflight(conn, task_id, worker_pid, claim_lock) -> bool:
+    """True when this run's own result says it died BEFORE its first turn.
+
+    Same authority rule as :func:`managed_run_exit_code`: the attempt's ``worker_result`` under
+    this claim, from a pid of this run. The worker sets it only when the exception was raised in
+    skill resolution, prompt assembly or agent construction — no model call, no tool call — so
+    the same input reproduces the same fault on every retry.
+    """
+    return bool(_managed_run_result(conn, task_id, worker_pid, claim_lock).get("preflight"))
+
+
+def _managed_run_result(conn, task_id, worker_pid, claim_lock) -> dict:
+    """The current run's ``worker_result`` payload when it speaks for this claim, else ``{}``."""
     def latest(kind):
         row = conn.execute(
             "SELECT e.payload FROM task_events e JOIN tasks t ON t.current_run_id=e.run_id "
@@ -306,4 +378,4 @@ def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
 
     result, bound = latest('worker_result'), latest('worker_bound')
     pids = {worker_pid, *([bound.get('pid')] if bound.get('claim_lock') == claim_lock else [])}
-    return result.get('exit_code') if result.get('claim_lock') == claim_lock and result.get('pid') in pids else None
+    return result if result.get('claim_lock') == claim_lock and result.get('pid') in pids else {}
