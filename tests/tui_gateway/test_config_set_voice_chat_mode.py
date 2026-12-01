@@ -36,3 +36,8 @@ def test_unknown_engine_is_refused_rather_than_written(config_home):
 
     assert answer["error"]["code"] == 4002
     assert not config_home.exists()
+
+
+def test_local_sophon_engine_is_accepted(config_home):
+    assert _set("sophon-live")["result"] == {"key": "voice.voice_chat_mode", "value": "sophon-live"}
+    assert yaml.safe_load(config_home.read_text())["voice"]["voice_chat_mode"] == "sophon-live"

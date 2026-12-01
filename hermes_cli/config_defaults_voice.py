@@ -8,12 +8,15 @@ VOICE_DEFAULTS = {
     #              selected); needs an OpenAI API key. $0.05/min voice layer billing.
     "voice_chat_mode": "chained",
     "gpt_live": {
-        "model": "gpt-live-1",
+        "model": "gpt-live-1.1",
         "voice": "marin",  # marin | quartz | ripple | vesper | willow | stone | gleam | meridian | ...
         # Extra sentences appended to the live model's conversation persona (tone, pacing, language).
         "instructions": "",
         # optional "api_key" / "base_url" keys override the OpenAI audio credentials for this mode only
     },
+    # sophon-live: the same full-duplex client protocol against a local voice model through its bridge.
+    # Needs "base_url" (the bridge, e.g. http://spark-c:8790/v1). No key required.
+    "sophon_live": {"base_url": "", "model": "sophon-realtime", "voice": "willow", "instructions": ""},
     "record_key": "ctrl+b",
     "submit_mode": "direct",  # TUI: direct submits immediately; draft = editable transcript
     "max_recording_seconds": 120,

@@ -29,7 +29,7 @@ vi.mock('@/lib/voice-live', () => ({
 const { $voiceLiveStatus, refreshVoiceLiveStatus, setVoiceChatMode } = await import('./voice-live')
 
 function status(mode: VoiceLiveStatus['mode']): VoiceLiveStatus {
-  return { available: true, mode, model: 'gpt-live-1', reason: null, voice: 'alloy' }
+  return { available: true, gptLiveAvailable: true, mode, model: 'gpt-live-1', reason: null, sophonLiveAvailable: true, voice: 'alloy' }
 }
 
 // Settle every outstanding fetch so no in-flight slot leaks into the next test.
@@ -48,6 +48,21 @@ beforeEach(async () => {
 })
 
 describe('setVoiceChatMode', () => {
+  it('writes the local engine through the same profile-scoped key', async () => {
+    const pending = setVoiceChatMode('sophon-live')
+
+    await vi.waitFor(() => expect(fetches).toHaveLength(1))
+    fetches[0].resolve(status('sophon-live'))
+    await pending
+
+    expect(requestAgent).toHaveBeenCalledWith('conn-a', 'work', 'config.set', {
+      key: 'voice.voice_chat_mode',
+      profile: 'work',
+      value: 'sophon-live'
+    })
+    expect($voiceLiveStatus.get()?.mode).toBe('sophon-live')
+  })
+
   it('routes the write through the viewed profile, not the bare active socket', async () => {
     const pending = setVoiceChatMode('gpt-live')
 

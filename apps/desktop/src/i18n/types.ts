@@ -3005,6 +3005,9 @@ export interface Translations extends NoticeTranslations {
     voiceEngineChangeFailed: string
     voiceEngineChainedShort: string
     voiceEngineLiveShort: string
+    voiceEngineSophon: string
+    voiceEngineSophonNeedsUrl: string
+    voiceEngineSophonShort: string
     voiceDictation: string
     speakReplies: string
     stopSpeakingReplies: string
