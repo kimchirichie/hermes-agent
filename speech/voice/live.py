@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Optional
@@ -32,7 +33,8 @@ logger = logging.getLogger(__name__)
 
 GPT_LIVE_MODE = "gpt-live"
 CHAINED_MODE = "chained"
-DEFAULT_LIVE_MODEL = "gpt-live-1"
+SOPHON_LIVE_MODE = "sophon-live"
+DEFAULT_LIVE_MODEL = "gpt-live-1.1"
 DEFAULT_LIVE_VOICE = "marin"
 DEFAULT_LIVE_BASE_URL = "https://api.openai.com/v1"
 # Voices the vendor lists for gpt-live-1 (live-conversations guide) plus the realtime defaults it
@@ -65,7 +67,15 @@ LIVE_PERSONA = (
     "- The user greets you, makes small talk, or asks you to repeat a result already provided.\n"
     "- You need a brief clarification to understand the request.\n\n"
     "Delegate before giving an answer that depends on backend work. Do not guess the result "
-    "while waiting; say briefly that you are checking, then wait for the result."
+    "while waiting. When you delegate, say only \"Got it.\" and then say nothing more of your "
+    "own until the app speaks or the result arrives. You may not claim the work is in progress "
+    "in any wording: not \"on it\", \"working\", \"still on it\", \"checking\", \"loading\", "
+    "\"waiting\", \"one moment\", \"just a moment\", \"let me check\", \"let me look\", \"I'll check\", "
+    "\"I'll take a look\", \"hang on\" or \"taking a bit longer\". Lines like these are spoken only by "
+    "the app, never by you. The only thing that counts as progress is an event labelled "
+    "\"[progress]\" from the app; a receipt, a delay, silence or your own guess is not progress. "
+    "Never fill the quiet with a status. If you were not told the work is progressing, say "
+    "nothing. Then wait for the result."
 )
 
 # Per-turn note prepended to the MODEL INPUT (never the byte-stable system prompt) when a turn
@@ -73,12 +83,23 @@ LIVE_PERSONA = (
 VOICE_LIVE_TURN_NOTE = (
     "[Note: this message is a delegation from a live spoken conversation. The text is a voice "
     "transcript (it may contain mis-hearings, hesitations and later corrections; use the latest "
-    "intent). Your reply will be spoken aloud by a voice model that paraphrases it: answer in plain "
-    "conversational sentences, keep it short (a few sentences unless the user asked for detail), no "
-    "markdown, no lists, no code blocks, no URLs read out character by character. Do the work with "
-    "your tools as usual; only the final facts need to be spoken. Do not claim an action succeeded "
-    "before it actually did.]"
+    "intent). Do the work with your tools as usual. A word like check, look up or confirm is a "
+    "read: change nothing unless the latest transcript line names an action (send, close, void, "
+    "refund, edit). Your final message is the only thing the voice model hears, and it paraphrases "
+    "only the headline; the app keeps the detail card as a silent reference and speaks it on request. Format it exactly as: a first line starting DONE:, FAILED: or NOT CONFIRMED: "
+    "followed by one or two plain sentences, the headline (no ids, hashes, links, tables, dollar amounts or "
+    "long numbers unless that number is the one thing the user must decide; name things by what they are, "
+    "never by id; never write a progress claim next to a result; no markdown); then a line holding only --- ; then the detail card (ids, links, tables, "
+    "timestamps), which stays in the chat. DONE only for a result you verified. FAILED when it did "
+    "not go through. NOT CONFIRMED when you could not verify a result. Do not claim an action "
+    "succeeded before it did. Write no other prose between tool calls.]"
 )
+
+# Milliseconds before GPT-Live speaks its own acknowledgement of a delegation. The API rejects
+# anything above 800 (400 "Expected a value <= 800"), so a longer wait cannot be configured
+# here. A thinking or commentary append cancels every pending acknowledgement, so the
+# renderer holds its tool-progress appends until after it.
+ACKNOWLEDGEMENT_DELAY_MS = 800
 
 
 def voice_live_turn_note(context: str = "") -> str:
@@ -100,14 +121,18 @@ def _voice_section() -> dict[str, Any]:
 
 
 def _live_section(voice: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    section = (voice if voice is not None else _voice_section()).get("gpt_live")
+    voice = voice if voice is not None else _voice_section()
+    key = "sophon_live" if voice_chat_mode(voice) == SOPHON_LIVE_MODE else "gpt_live"
+    section = voice.get(key)
     return section if isinstance(section, dict) else {}
 
 
 def voice_chat_mode(voice: Optional[dict[str, Any]] = None) -> str:
-    """``chained`` (default) or ``gpt-live``. Accepts the underscore spelling too."""
+    """``chained`` (default), ``gpt-live`` or ``sophon-live`` (the local Spark voice model). Accepts the underscore spelling too."""
     raw = (voice if voice is not None else _voice_section()).get("voice_chat_mode")
     mode = str(raw or CHAINED_MODE).strip().lower().replace("_", "-")
+    if mode == SOPHON_LIVE_MODE:
+        return SOPHON_LIVE_MODE
     return GPT_LIVE_MODE if mode in {GPT_LIVE_MODE, "gptlive", "live"} else CHAINED_MODE
 
 
@@ -123,8 +148,26 @@ def _resolve_credentials(live: dict[str, Any]) -> tuple[str, str]:
     return api_key, base_url
 
 
+def _read_instructions_file(path: str) -> str:
+    """Persona text from disk, so a long prompt can live in markdown instead of config."""
+    expanded = os.path.expanduser(path.strip())
+    try:
+        with open(expanded, "r", encoding="utf-8-sig") as handle:
+            return handle.read().strip()
+    except OSError as exc:
+        logger.warning("voice.gpt_live.instructions_file unreadable (%s): %s; "
+                       "falling back to voice.gpt_live.instructions", expanded, exc)
+        return ""
+
+
 def live_instructions(live: Optional[dict[str, Any]] = None) -> str:
-    extra = str((live if live is not None else _live_section()).get("instructions") or "").strip()
+    section = live if live is not None else _live_section()
+    extra = ""
+    file_path = str(section.get("instructions_file") or "").strip()
+    if file_path:
+        extra = _read_instructions_file(file_path)
+    if not extra:
+        extra = str(section.get("instructions") or "").strip()
     return f"{LIVE_PERSONA}\n\n{extra}" if extra else LIVE_PERSONA
 
 
@@ -135,10 +178,19 @@ def resolve_gpt_live_status() -> dict[str, Any]:
     mode = voice_chat_mode(voice)
     live = _live_section(voice)
     api_key, _base = _resolve_credentials(live)
+    sophon = voice.get("sophon_live")
+    sophon_url = str((sophon or {}).get("base_url") or "").strip() if isinstance(sophon, dict) else ""
+    gpt_section = voice.get("gpt_live") if isinstance(voice.get("gpt_live"), dict) else {}
+    gpt_key, _ = _resolve_credentials(gpt_section)
+    selected_ok = bool(sophon_url) if mode == SOPHON_LIVE_MODE else bool(api_key)
     return {
         "mode": mode,
-        "available": bool(api_key),
-        "reason": None if api_key else "no OpenAI API key (set OPENAI_API_KEY or voice.gpt_live.api_key)",
+        "available": selected_ok,
+        "gpt_live_available": bool(gpt_key),
+        "sophon_live_available": bool(sophon_url),
+        "reason": None if selected_ok else (
+            "no voice.sophon_live.base_url" if mode == SOPHON_LIVE_MODE
+            else "no OpenAI API key (set OPENAI_API_KEY or voice.gpt_live.api_key)"),
         "model": str(live.get("model") or DEFAULT_LIVE_MODEL),
         "voice": str(live.get("voice") or DEFAULT_LIVE_VOICE),
     }
@@ -152,7 +204,7 @@ def build_session_config(history: Optional[list] = None) -> dict[str, Any]:
         "model": str(live.get("model") or DEFAULT_LIVE_MODEL),
         "instructions": live_instructions(live),
         "audio": {"output": {"voice": str(live.get("voice") or DEFAULT_LIVE_VOICE)}},
-        "delegation": {"type": "client"},
+        "delegation": {"type": "client", "acknowledgement_delay_ms": ACKNOWLEDGEMENT_DELAY_MS},
     }
     if history:
         config["input"] = history
@@ -168,7 +220,11 @@ def create_webrtc_session(sdp_offer: str, history: Optional[list] = None) -> dic
     """
     live = _live_section()
     api_key, base_url = _resolve_credentials(live)
-    if not api_key:
+    local = voice_chat_mode() == SOPHON_LIVE_MODE
+    if local:
+        if not str(live.get("base_url") or "").strip():
+            raise ValueError("Sophon-Live needs voice.sophon_live.base_url (the bridge address)")
+    elif not api_key:
         raise ValueError("GPT-Live needs an OpenAI API key (OPENAI_API_KEY or voice.gpt_live.api_key)")
     body = json.dumps({
         "session": build_session_config(history),
@@ -176,7 +232,7 @@ def create_webrtc_session(sdp_offer: str, history: Optional[list] = None) -> dic
     }).encode("utf-8")
     req = urllib.request.Request(
         f"{base_url}/live/sessions", data=body, method="POST",
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
+        headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {api_key}"} if api_key else {})})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))

@@ -72,7 +72,9 @@ class TestSessionCreation:
         assert captured["url"] == "https://api.example/v1/live/sessions"
         assert captured["auth"] == "Bearer sk-test"
         session = captured["body"]["session"]
-        assert session["delegation"] == {"type": "client"}
+        assert session["delegation"] == {
+            "type": "client", "acknowledgement_delay_ms": voice_live.ACKNOWLEDGEMENT_DELAY_MS}
+        assert 0 <= voice_live.ACKNOWLEDGEMENT_DELAY_MS <= 800, "GPT-Live rejects acknowledgement_delay_ms above 800 with a 400"
         assert session["audio"]["output"]["voice"] == "willow"
         assert session["instructions"].endswith("Speak Spanish.")
         assert session["input"][0]["role"] == "user"
@@ -86,6 +88,25 @@ class TestSessionCreation:
         with pytest.raises(ValueError):
             voice_live.create_webrtc_session("v=0 offer")
         assert voice_live.resolve_gpt_live_status()["available"] is False
+
+
+class TestProgressWordsAreEarned:
+    """Doctrine 48: the voice may not claim progress on its own. Only the app's labelled event counts."""
+
+    FORBIDDEN_CLAIMS = ("on it", "working", "still on it", "checking", "loading", "waiting",
+                        "one moment", "just a moment", "let me check", "i'll take a look",
+                        "hang on", "taking a bit longer")
+
+    def test_base_prompt_forbids_every_soft_progress_claim_and_names_the_only_signal(self):
+        text = voice_live.LIVE_PERSONA.lower()
+        for phrase in self.FORBIDDEN_CLAIMS:
+            assert phrase in text, f"the base prompt must name {phrase!r} as a forbidden claim"
+        assert "[progress]" in text
+        assert "say only \"got it.\"" in text
+        assert "say briefly that you are checking" not in text, "the old instruction told the voice to claim progress"
+
+    def test_base_prompt_stays_short_for_the_live_models_small_window(self):
+        assert len(voice_live.LIVE_PERSONA) < 2600
 
 
 class TestVoiceLiveTurnNote:
@@ -106,6 +127,13 @@ class TestVoiceLiveTurnNote:
         note = server._hud_surface_note(busy_session)
         assert note.startswith(voice_live.VOICE_LIVE_TURN_NOTE)
         assert "User: what's the weather" in note
+
+    def test_turn_note_carries_the_reply_contract_for_every_profile(self):
+        """One contract text for all profiles: the directives, the delimiter, the read-only rule."""
+        note = voice_live.voice_live_turn_note("User: check journey 12")
+        for needle in ("DONE:", "FAILED:", "NOT CONFIRMED:", "---", "read: change nothing"):
+            assert needle in note
+        assert note.startswith(voice_live.VOICE_LIVE_TURN_NOTE)
 
     def test_voice_context_ignored_off_the_live_surface(self, busy_session):
         server._methods["prompt.submit"](

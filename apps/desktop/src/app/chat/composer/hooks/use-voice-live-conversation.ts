@@ -2,35 +2,83 @@ import { atom, type WritableAtom } from 'nanostores'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { useI18n } from '@/i18n'
-import { sanitizeTextForSpeech } from '@/lib/speech-text'
 import { type LiveHistoryMessage, type LiveTranscriptFragment, VoiceLiveSession } from '@/lib/voice-live'
+import {
+  FAILED_LINE,
+  isBackchannel,
+  isDetailsRequest,
+  NOT_CONFIRMED_LINE,
+  parseVoiceReply,
+  speakableDetails
+} from '@/lib/voice-live-reply'
 import { isVoiceStopCommand } from '@/lib/voice-stop-word'
 import { notify, notifyError } from '@/store/notifications'
 
+import type { SteerOutcome } from '../busy-submit-state'
 import { useComposerScope } from '../scope'
 
 import { micError } from './use-mic-recorder'
 import type { ConversationStatus } from './use-voice-conversation'
 
-/** How long an accepted delegation may sit before the gateway shows the turn running. */
+/** How long a sent delegation may sit before the gateway shows the turn running;
+ *  past it, with no reply either, the voice says not confirmed. */
 const SUBMIT_SETTLE_GRACE_MS = 15_000
 /** Quiet after the last user transcript fragment before the utterance is judged
  *  as a whole ("stop" ends the chat; "stop the container" is a request). */
 const UTTERANCE_SETTLE_MS = 1_500
 
+/** "Taking longer" lines: fact-free, at most one per entry, measured from the
+ *  first progress signal (the gateway showing the turn running, a tool
+ *  running, or reply text arriving), never from the send. A delegation nobody
+ *  picked up gets no such line: after SUBMIT_SETTLE_GRACE_MS of silence it is
+ *  spoken as not confirmed (module 48, "Progress words are earned"). Rick has
+ *  not named the wait yet; 8 s then 20 s is the proposed default. */
+export const WORKING_LINES: ReadonlyArray<{ afterMs: number; text: string }> = [
+  { afterMs: 8_000, text: 'Still working on it.' },
+  { afterMs: 20_000, text: 'Still on it, this one is taking a bit longer.' }
+]
+/** A running delegation may not stay silent forever: this long after its first
+ *  progress signal the voice is told it is not confirmed and the delegation
+ *  ends (a late result is then chat-only). */
+export const MAX_SILENT_MS = 180_000
+/** The tool-label `think()` cancels every pending automatic acknowledgement in
+ *  the session, so it waits until the acknowledgement had its chance. Keep in
+ *  step with `ACKNOWLEDGEMENT_DELAY_MS` in tools/voice_live.py. */
+const TOOL_THINK_AFTER_MS = 1_500
+
+/** Sent to the voice model once, when the delegation shows a real progress signal. The base
+ *  prompt (tools/voice_live.py LIVE_PERSONA) says this label is the only thing that counts
+ *  as progress. Keep the two in step. */
+export const PROGRESS_LABEL = '[progress] The request is running. Not done yet.'
+
+/** Spoken on the delegation the live model just created when the words could
+ *  not reach the running turn. `think` is never read aloud, and silence lets
+ *  the live model claim the request went through (the settle-path lesson). */
+const QUEUED_NOTICE = 'That request is queued for right after the one already running.'
+const NO_DETAILS_NOTICE = 'There are no more details for that one.'
+const BACKCHANNEL_NOTE = 'The user only murmured a fragment while work runs. It is not a request. Say nothing.'
+const UNDELIVERED_NOTICE = 'Sorry, I could not pass that through while the current request is still running.'
+
 interface PendingVoiceResponse {
   id: string
   pending: boolean
   text: string
+  /** The user stopped the reply before it finished: its text is partial. */
+  interrupted?: boolean
 }
 
 interface VoiceLiveConversationOptions {
   busy: boolean
   enabled: boolean
   onFatalError?: () => void
-  /** Interrupt the in-flight Hermes turn (Stop-button seam). Fired when a new
-   *  delegation supersedes one still running. */
-  onInterrupt?: () => Promise<void> | void
+  /**
+   * Steer the running Hermes turn with the words the user just spoke — the
+   * composer's steer seam. Voice never interrupts a turn: a spoken correction
+   * mid-turn redirects it (the composer's Steer action, not its Stop button),
+   * and a steer that cannot carry the words queues them as the next turn. The
+   * outcome decides which delegation the reply is reported under.
+   */
+  onSteer?: (text: string) => Promise<SteerOutcome> | SteerOutcome
   onStopWord?: () => void
   /** Submit a Hermes turn: `text` is the user's last words (the bubble and the
    *  persisted row), `voiceContext` the recent spoken exchange for the model. */
@@ -106,7 +154,7 @@ export function useVoiceLiveConversation({
   busy,
   enabled,
   onFatalError,
-  onInterrupt,
+  onSteer,
   onStopWord,
   onSubmit,
   pendingResponse,
@@ -152,16 +200,23 @@ export function useVoiceLiveConversation({
   const userUtteranceRef = useRef('')
   const utteranceTimerRef = useRef<null | number>(null)
   const delegationRef = useRef<null | string>(null)
-  const spokenLengthRef = useRef(0)
-  const spokenResponseIdRef = useRef<null | string>(null)
+  // Delegation-keyed timers: they outlive the reply-drive effect, which tears
+  // down whenever activeDelegation, busy or status changes.
+  const workingTimersRef = useRef<number[]>([])
+  const workingArmedRef = useRef(false)
   const lastToolLabelRef = useRef<null | string>(null)
   const wasEnabledRef = useRef(enabled)
+  // Last spoken correction wins: a second utterance arriving while the first
+  // steer is still in flight supersedes it.
+  const steerSeqRef = useRef(0)
+  // The detail card of the last settled reply: chat text and silent reference, spoken only on request.
+  const lastDetailsRef = useRef('')
 
   const latest = useRef({
     activeToolLabel,
     beforeMicOpen,
     onFatalError,
-    onInterrupt,
+    onSteer,
     onStopWord,
     onSubmit,
     pendingResponse,
@@ -173,7 +228,7 @@ export function useVoiceLiveConversation({
     activeToolLabel,
     beforeMicOpen,
     onFatalError,
-    onInterrupt,
+    onSteer,
     onStopWord,
     onSubmit,
     pendingResponse,
@@ -191,10 +246,26 @@ export function useVoiceLiveConversation({
     busyRef.current = busy
   }, [busy])
 
-  const setDelegation = useCallback((id: null | string) => {
-    delegationRef.current = id
-    setActiveDelegation(id)
+  const clearWorkingTimers = useCallback(() => {
+    for (const timer of workingTimersRef.current) {
+      window.clearTimeout(timer)
+    }
+
+    workingTimersRef.current = []
+    workingArmedRef.current = false
   }, [])
+
+  const setDelegation = useCallback(
+    (id: null | string) => {
+      if (id === null) {
+        clearWorkingTimers()
+      }
+
+      delegationRef.current = id
+      setActiveDelegation(id)
+    },
+    [clearWorkingTimers]
+  )
 
   const refreshStatus = useCallback(() => {
     if (!sessionRef.current) {
@@ -212,6 +283,53 @@ export function useVoiceLiveConversation({
     }
   }, [])
 
+  /** Start the "taking longer" lines and the silence cap. Called once, on the
+   *  delegation's first progress signal, never at send. They speak on whichever
+   *  delegation is current when they fire (a steer re-points it) and stop the
+   *  moment it settles. */
+  const armWorkingTimers = useCallback(
+    (session: VoiceLiveSession) => {
+      if (workingArmedRef.current) {
+        return
+      }
+
+      workingArmedRef.current = true
+      const live = () => (sessionRef.current === session ? delegationRef.current : null)
+
+      // The one labelled progress event the voice model may act on: sent once, on the same
+      // first real signal that gates the working timers (module 48, "Progress words are earned").
+      const progressId = live()
+
+      if (progressId) {
+        session.think(progressId, PROGRESS_LABEL)
+      }
+
+      workingTimersRef.current = [
+        ...WORKING_LINES.map(line =>
+          window.setTimeout(() => {
+            const id = live()
+
+            if (id) {
+              session.speak(id, line.text)
+            }
+          }, line.afterMs)
+        ),
+        window.setTimeout(() => {
+          const id = live()
+
+          if (id) {
+            lastDetailsRef.current = ''
+            session.speak(id, NOT_CONFIRMED_LINE)
+            latest.current.consumePendingResponse()
+            setDelegation(null)
+            refreshStatus()
+          }
+        }, MAX_SILENT_MS)
+      ]
+    },
+    [refreshStatus, setDelegation]
+  )
+
   const end = useCallback(async () => {
     startEpochRef.current += 1
     startingRef.current = false
@@ -225,8 +343,6 @@ export function useVoiceLiveConversation({
     const session = sessionRef.current
     sessionRef.current = null
     setDelegation(null)
-    spokenResponseIdRef.current = null
-    spokenLengthRef.current = 0
     speakingRef.current = false
     session?.close()
     setMuted(false)
@@ -252,6 +368,48 @@ export function useVoiceLiveConversation({
       startingRef.current = false
 
       return
+    }
+
+    /**
+     * A spoken correction while a turn is running: steer it, never interrupt
+     * it. `delegationId` is the delegation the live model just created and is
+     * waiting on, so the running turn's reply is reported under it once the
+     * steer lands.
+     */
+    const steerRunningTurn = async (live: VoiceLiveSession, delegationId: string, prompt: string) => {
+      const seq = ++steerSeqRef.current
+      let outcome: SteerOutcome = false
+
+      try {
+        outcome = (await latest.current.onSteer?.(prompt)) ?? false
+      } catch {
+        outcome = false
+      }
+
+      // The conversation ended, or a newer correction superseded this one.
+      if (sessionRef.current !== live || steerSeqRef.current !== seq) {
+        return
+      }
+
+      if (outcome === 'steered') {
+        // The running turn carries the correction now, so its reply answers the
+        // delegation the live model is waiting on — report it under that one.
+        //
+        // The working timers keep their original start: the user has already
+        // waited that long.
+        setDelegation(delegationId)
+        turnObservedRef.current = true
+        armWorkingTimers(live)
+        refreshStatus()
+
+        return
+      }
+
+      // The words never reached the running turn (queued as the next one, or
+      // refused outright). Say so on the delegation the live model awaits:
+      // `think` would be silent, and silence lets the model claim the request
+      // went through.
+      live.speak(delegationId, outcome === 'queued' ? QUEUED_NOTICE : UNDELIVERED_NOTICE)
     }
 
     const session = new VoiceLiveSession(
@@ -314,15 +472,35 @@ export function useVoiceLiveConversation({
             return
           }
 
-          // A newer request supersedes an in-flight turn: stop it so the answer
-          // the voice speaks is for what the user asked last.
+          // "Details" / "say more" speaks the last detail card; it never becomes a turn.
+          if (!busyRef.current && isDetailsRequest(prompt)) {
+            const spoken = speakableDetails(lastDetailsRef.current)
+            session.speak(delegationId, spoken || NO_DETAILS_NOTICE)
+
+            return
+          }
+
+          // A murmur while work runs ("mm", "got it") is not a turn: close the
+          // delegation the voice just opened without a word and without steering.
+          if (busyRef.current && isBackchannel(prompt)) {
+            session.think(delegationId, BACKCHANNEL_NOTE)
+
+            return
+          }
+
+          // A newer request while a turn is running is a correction, not a
+          // reason to throw work away: it STEERS the running turn — the same
+          // policy the text composer follows (`busy_input_mode: steer`).
+          // Nothing on this path interrupts: the old code called onInterrupt
+          // here, which killed whatever Hermes was doing mid-tool and let the
+          // voice answer a request that had been abandoned.
           if (busyRef.current) {
-            void latest.current.onInterrupt?.()
+            void steerRunningTurn(session, delegationId, prompt)
+
+            return
           }
 
           setDelegation(delegationId)
-          spokenResponseIdRef.current = null
-          spokenLengthRef.current = 0
           lastToolLabelRef.current = null
           turnObservedRef.current = false
           submittedAtRef.current = Date.now()
@@ -330,7 +508,8 @@ export function useVoiceLiveConversation({
           refreshStatus()
           void Promise.resolve(latest.current.onSubmit(prompt, voiceContext)).catch(error => {
             notifyError(error, voiceCopy.liveDelegationFailed)
-            session.speak(delegationId, 'Sorry, I could not reach Hermes for that request.')
+            lastDetailsRef.current = ''
+            session.speak(delegationId, FAILED_LINE)
             setDelegation(null)
             refreshStatus()
           })
@@ -380,12 +559,13 @@ export function useVoiceLiveConversation({
       setStatus('idle')
       latest.current.onFatalError?.()
     }
-  }, [end, levelStore, refreshStatus, setDelegation, voiceCopy])
+  }, [armWorkingTimers, end, levelStore, refreshStatus, setDelegation, voiceCopy])
 
-  // Drive the reply back into the voice: stream commentary as Hermes writes
-  // it (sentence-chunked), quiet tool progress as thinking appends, and clear
-  // the delegation when the turn settles.
-  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- turn-coordination refs (delegation id / spoken cursor), not atom mirrors
+  // Drive the reply back into the voice. The reply is buffered: nothing of it
+  // is spoken until the turn settles, then ONE directive (see lib/voice-live-reply)
+  // is spoken. Quiet tool progress goes in as thinking appends. A delegation
+  // always ends in done, failed or not confirmed, never in silence.
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- turn-coordination refs (delegation id), not atom mirrors
   useEffect(() => {
     const session = sessionRef.current
     const delegationId = delegationRef.current
@@ -394,18 +574,29 @@ export function useVoiceLiveConversation({
       return undefined
     }
 
+    const settle = (text: string) => {
+      lastDetailsRef.current = ''
+      latest.current.consumePendingResponse()
+      session.speak(delegationId, text)
+      setDelegation(null)
+      refreshStatus()
+    }
+
     const tick = () => {
       if (sessionRef.current !== session || delegationRef.current !== delegationId) {
         return
       }
 
+      // Progress signal: the gateway shows the turn running. That is the
+      // acknowledgement the app already has; nothing is said before it.
       if (busyRef.current) {
         turnObservedRef.current = true
+        armWorkingTimers(session)
       }
 
       const tool = latest.current.activeToolLabel?.() ?? null
 
-      if (tool && tool !== lastToolLabelRef.current) {
+      if (tool && tool !== lastToolLabelRef.current && Date.now() - submittedAtRef.current > TOOL_THINK_AFTER_MS) {
         lastToolLabelRef.current = tool
         session.think(delegationId, `Hermes is working: ${tool}. Not done yet.`)
       }
@@ -414,35 +605,27 @@ export function useVoiceLiveConversation({
 
       if (response) {
         turnObservedRef.current = true
+        armWorkingTimers(session)
 
-        if (spokenResponseIdRef.current !== response.id) {
-          spokenResponseIdRef.current = response.id
-          spokenLengthRef.current = 0
+        if (response.pending || busyRef.current) {
+          return
         }
 
-        const spoken = sanitizeTextForSpeech(response.text)
-
-        // Append only completed sentences while streaming; the tail lands on settle.
-        if (response.pending || busyRef.current) {
-          const boundary = spoken.lastIndexOf('. ', spoken.length - 2)
-          const cut = boundary > spokenLengthRef.current ? boundary + 1 : spokenLengthRef.current
-
-          if (cut > spokenLengthRef.current) {
-            session.speak(delegationId, spoken.slice(spokenLengthRef.current, cut))
-            spokenLengthRef.current = cut
-          }
+        if (response.interrupted) {
+          settle(FAILED_LINE)
 
           return
         }
 
-        if (spoken.length > spokenLengthRef.current) {
-          session.speak(delegationId, spoken.slice(spokenLengthRef.current))
-          spokenLengthRef.current = spoken.length
+        const reply = parseVoiceReply(response.text)
+
+        if (reply.details) {
+          session.reference(delegationId, reply.details)
         }
 
-        latest.current.consumePendingResponse()
-        setDelegation(null)
-        refreshStatus()
+        // A directive with no words, or no directive at all, confirms nothing.
+        settle(reply.spoken ? reply.spoken : reply.kind === 'failed' ? FAILED_LINE : NOT_CONFIRMED_LINE)
+        lastDetailsRef.current = reply.details
 
         return
       }
@@ -453,13 +636,12 @@ export function useVoiceLiveConversation({
         !busyRef.current &&
         (turnObservedRef.current || Date.now() - submittedAtRef.current > SUBMIT_SETTLE_GRACE_MS)
       ) {
-        // Turn settled without a speakable reply (tool-only, error, interrupted).
-        if (spokenLengthRef.current === 0) {
-          session.think(delegationId, 'Hermes finished that request without a spoken result.')
-        }
-
-        setDelegation(null)
-        refreshStatus()
+        // Settled with no reply text (a tool-only turn, which may well have
+        // succeeded). `think` is never read aloud and silence lets the live
+        // model announce a success Hermes never reported (MS journey 1285), so
+        // this is spoken, but as "not confirmed": only an error or a cut-off
+        // says "failed".
+        settle(NOT_CONFIRMED_LINE)
       }
     }
 
@@ -467,7 +649,7 @@ export function useVoiceLiveConversation({
     tick()
 
     return () => window.clearInterval(timer)
-  }, [activeDelegation, busy, refreshStatus, setDelegation, status])
+  }, [activeDelegation, armWorkingTimers, busy, refreshStatus, setDelegation, status])
 
   const toggleMute = useCallback(() => {
     setMuted(value => {
