@@ -12,6 +12,9 @@ import queue
 import threading
 import time
 from agent.i18n import t
+from agent.restart_soft_stop import (
+    RESUME_REASON as RESTART_SOFT_STOP_RESUME_REASON, is_soft_stop_result,
+)
 from agent.turn_failure_copy import (
     FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE, OPEN_TURN_TAIL_ROLES, PARTIAL_FAILED_TURN_NOTICE,
 )
@@ -165,6 +168,22 @@ class GatewayTurnPersistenceMixin:
             _platform_name, source.chat_id or "unknown", session_key or "unknown",
             time.time() - _msg_start_time, agent_result.get("api_calls", 0), len(response),
         )
+
+        # A turn that stopped itself at a step boundary for a pending restart has NO other writer
+        # of its recovery marker: the shutdown drain only marks sessions still running when it
+        # starts. Write it here, before the shutdown-time clear below (which runs only on success).
+        if session_key and is_soft_stop_result(agent_result):
+            try:
+                await self.async_session_store.mark_resume_pending(
+                    session_key, RESTART_SOFT_STOP_RESUME_REASON)
+                _soft_stopped = getattr(self, "_restart_soft_stop_sessions", None)
+                if _soft_stopped is not None:
+                    _soft_stopped.add(session_key)
+            except Exception as _e:
+                logger.debug(
+                    "mark_resume_pending for restart soft stop failed for %s: %s", session_key, _e,
+                    exc_info=True,
+                )
 
         # Successful turn: clear the consecutive-restart stuck-loop counter and resume_pending (set
         # by drain-timeout shutdown) so later messages don't get the restart-interruption note.

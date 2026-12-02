@@ -92,6 +92,41 @@ def _owned_by_this_process(conn, row: Any, me: int) -> bool:
     return _is_child_of(worker_pid, me)
 
 
+def park_run(
+    conn, task_id: str, *, claim_lock: Any, pid: Optional[int], run_id: Optional[int], reason: str,
+    expected_run_id: Optional[int] = None, error_text: Optional[str] = None,
+) -> Optional[dict]:
+    """Return one running card to its retry lane, run ``interrupted``, retry budget untouched.
+
+    The one parking write, shared by the gateway's shutdown sweep and a worker that wraps up on
+    its own (``kanban_park``). None when the claim moved on (another writer got there first).
+    """
+    kb = _kb()
+    retry_status = kb._retry_status_for_run(conn, task_id, run_id)
+    payload = {"pid": pid, "reason": reason, "retry_status": retry_status, "parked_before_shutdown": True}
+    error_text = error_text or (
+        f"interrupted by {reason}: the gateway stopped while this run was in flight "
+        "— parked before the worker was signalled, retry budget untouched"
+    )
+    sql = (
+        "UPDATE tasks SET status = ?, claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
+        "worker_started_at = NULL, last_heartbeat_at = NULL "
+        "WHERE id = ? AND status = 'running' AND claim_lock IS ?"
+    )
+    params: list = [retry_status, task_id, claim_lock]
+    if expected_run_id is not None:
+        sql += " AND current_run_id = ?"
+        params.append(int(expected_run_id))
+    with kb.write_txn(conn):
+        if conn.execute(sql, params).rowcount != 1:
+            return None
+        ended = kb._end_run(
+            conn, task_id, outcome="interrupted", status="interrupted", error=error_text, metadata=payload,
+        )
+        kb._append_event(conn, task_id, "interrupted", payload, run_id=ended)
+    return {"task_id": task_id, "run_id": ended, "pid": pid, "retry_status": retry_status}
+
+
 def _park_board(conn, slug: str, me: int, reason: str) -> list[dict]:
     kb = _kb()
     rows = conn.execute(
@@ -100,38 +135,14 @@ def _park_board(conn, slug: str, me: int, reason: str) -> list[dict]:
     ).fetchall()
     parked: list[dict] = []
     for row in rows:
-        task_id = row["id"]
         if not _owned_by_this_process(conn, row, me):
             continue
-        pid = int(kb._row_get(row, "worker_pid"))
-        retry_status = kb._retry_status_for_run(conn, task_id, kb._row_get(row, "current_run_id"))
-        error_text = (
-            f"interrupted by {reason}: the gateway stopped while this run was in flight "
-            "— parked before the worker was signalled, retry budget untouched"
+        done = park_run(
+            conn, row["id"], claim_lock=row["claim_lock"], pid=int(kb._row_get(row, "worker_pid")),
+            run_id=kb._row_get(row, "current_run_id"), reason=reason,
         )
-        payload = {
-            "pid": pid,
-            "reason": reason,
-            "retry_status": retry_status,
-            "parked_before_shutdown": True,
-        }
-        with kb.write_txn(conn):
-            cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                "last_heartbeat_at = NULL "
-                "WHERE id = ? AND status = 'running' AND claim_lock IS ?",
-                (retry_status, task_id, row["claim_lock"]),
-            )
-            if cur.rowcount != 1:
-                continue
-            run_id = kb._end_run(
-                conn, task_id, outcome="interrupted", status="interrupted",
-                error=error_text, metadata=payload,
-            )
-            kb._append_event(conn, task_id, "interrupted", payload, run_id=run_id)
-        parked.append({"board": slug, "task_id": task_id, "run_id": run_id,
-                       "pid": pid, "retry_status": retry_status})
+        if done is not None:
+            parked.append({"board": slug, **done})
     return parked
 
 
