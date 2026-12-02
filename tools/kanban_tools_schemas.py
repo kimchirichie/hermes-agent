@@ -168,6 +168,23 @@ KANBAN_COMPLETE_SCHEMA = _schema(
     [],
 )
 
+KANBAN_PARK_SCHEMA = _schema(
+    "kanban_park",
+    (
+        "Pause this task for a gateway restart. Commit your files first. Posts your handoff as a "
+        "comment and returns the card to ready WITHOUT spending a retry; after the restart a fresh "
+        "worker resumes from the handoff. Call it when told a restart is pending, then stop."
+    ),
+    {
+        "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
+        "handoff": _prop("string", (
+            "What is done, what you were in the middle of, and the exact next step, so a fresh "
+            "worker can continue without you."
+        )),
+    },
+    ["handoff"],
+)
+
 KANBAN_BLOCK_SCHEMA = _schema(
     "kanban_block",
     (

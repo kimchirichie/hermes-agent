@@ -1800,6 +1800,7 @@ _AGENT_ENV_BRIDGE = {
     "session_stall_timeout": "HERMES_SESSION_STALL_TIMEOUT",
     "restart_drain_timeout": "HERMES_RESTART_DRAIN_TIMEOUT",
     "cron_drain_timeout": "HERMES_CRON_DRAIN_TIMEOUT",
+    "restart_soft_stop_turns": "HERMES_RESTART_SOFT_STOP_TURNS",
     "gateway_auto_continue_freshness": "HERMES_AUTO_CONTINUE_FRESHNESS",
     "gateway_startup_restore_drain_timeout": "HERMES_STARTUP_RESTORE_DRAIN_TIMEOUT",
     "gateway_startup_warmup_timeout": "HERMES_STARTUP_WARMUP_TIMEOUT"}

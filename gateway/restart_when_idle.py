@@ -217,7 +217,7 @@ async def await_idle(runner) -> bool:
     loop = asyncio.get_running_loop()
     started = loop.time()
     next_warn = started + warn_every
-    last_status = 0.0
+    last_status = float("-inf")  # publish restart_requested on the first tick: workers read it
     while not _idle(runner):
         now = loop.time()
         if now >= next_warn:

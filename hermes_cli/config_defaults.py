@@ -110,6 +110,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # pass with work still running, a WARNING names every unit and the wait continues. Only a
         # forced restart (`pause-for-update` with force) or SIGTERM stops live work.
         "restart_after_turn_timeout": 1800,
+        # Soft stop for chat turns while an in-band restart is pending: a gateway turn that sees
+        # ``restart_requested`` in gateway_state.json finishes the tool call it is in and stops
+        # before its next iteration instead of holding "restart when idle" open for a long tool
+        # loop. The gateway marks the session ``resume_pending`` and boot auto-continue finishes
+        # the work. Only chat turns (gateway sessions) are affected; cron, delegations, api_server
+        # runs and kanban workers keep their own behaviour. false = pre-soft-stop behaviour.
+        "restart_soft_stop_turns": True,
         # Max seconds a submitted prompt waits for the deferred agent build (MCP discovery, model
         # metadata, skills scan) before failing visibly. The prompt is delivered as soon as the
         # build completes (progress notice past 30s), so this only fires on a hung build. Raise for

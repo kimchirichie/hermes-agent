@@ -1835,9 +1835,12 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         if ctx.timed_out:
             return
         # Graceful drain: clear the pre-drain resume_pending markers so sessions that finished
-        # during the drain window don't carry a stale flag.
+        # during the drain window don't carry a stale flag. A session whose turn stopped itself
+        # for the pending restart did NOT finish — its marker (written at the step boundary) is
+        # what boot auto-continue resumes from, so it is kept.
+        _soft_stopped = getattr(self, "_restart_soft_stop_sessions", None) or set()
         for _sk in _pre_drain_keys:
-            if _sk not in self._running_agents:
+            if _sk not in self._running_agents and _sk not in _soft_stopped:
                 try:
                     await self.async_session_store.clear_resume_pending(_sk)
                 except Exception as _e:

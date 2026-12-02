@@ -1358,6 +1358,16 @@ gateway in the middle of its drain. launchd caps its stop timeout at 60 s, so on
 is limited to what fits inside that.
 :::
 
+### Turns that stop for a pending restart
+
+An in-band restart waits for idle, so one long tool loop would hold it open. With
+`agent.restart_soft_stop_turns` (default `true`), a chat turn that is already mid-work and sees
+`restart_requested` finishes the tool call it is in, stops before its next model call, and its
+session is marked `resume_pending`. The gateway then restarts as soon as it is idle, and after
+boot the existing auto-continue finishes that turn. A turn that has not started yet is served
+normally; cron jobs, background delegations, `api_server` runs and kanban workers are unaffected.
+Set it to `false` to let turns run to completion and hold the restart for as long as they take.
+
 ## Session Stall Watchdog
 
 The gateway runs a notify-only stall watchdog (`agent.session_stall_timeout`, default `300` seconds, `0` = disabled). When a busy session has a **pending inbound follow-up** and the agent's shared activity clock has been idle for at least this long, the gateway logs a WARNING and sends the user a one-shot notification:

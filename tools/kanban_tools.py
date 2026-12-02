@@ -26,8 +26,8 @@ from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_CLAIM_CHECK_SCHEMA, KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA,
     KANBAN_LINK_SCHEMA, KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA,
-    KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA,
-    KANBAN_UNBLOCK_SCHEMA)
+    KANBAN_PARK_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA,
+    KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +110,7 @@ def _check_kanban_orchestrator_mode() -> bool:
 # (heartbeat / attach / attach_url) do not terminate a run and are not gated.
 _RUN_LIFECYCLE_TOOLS = frozenset({
     "kanban_complete", "kanban_block", "kanban_schedule",
-    "kanban_request_review", "kanban_request_changes",
+    "kanban_request_review", "kanban_request_changes", "kanban_park",
 })
 
 class _Reject(Exception):
@@ -687,6 +687,32 @@ def inject_new_comments_from_env(agent: Any) -> bool:
         return False
 
 
+# Cue: a worker learns a graceful restart is pending from the gateway's own published
+# ``restart_requested`` (gateway_state.json). Steered in once, so the worker commits, writes a
+# handoff and calls ``kanban_park`` instead of starting work the restart would cut off.
+_cue_sent = False
+_PARK_CUE = (
+    "The gateway is restarting and will not wait for you. Wrap up now: commit your files, then "
+    "call kanban_park with a handoff (what is done, what you were doing, the exact next step). "
+    "The card returns to ready without costing a retry and a fresh worker resumes from your handoff."
+)
+
+
+def inject_restart_cue_from_env(agent: Any) -> bool:
+    """Steer the park cue into ``agent`` once when the gateway has a restart pending; never raises."""
+    global _cue_sent
+    if (_cue_sent or agent is None or not hasattr(agent, "steer")
+            or not os.environ.get("HERMES_KANBAN_TASK") or not _is_dispatcher_owned_worker()):
+        return False
+    try:
+        from gateway.status import read_runtime_status
+        if (read_runtime_status() or {}).get("restart_requested"):
+            _cue_sent = bool(agent.steer(_PARK_CUE))
+    except Exception:
+        logger.debug("restart-cue: bridge failed", exc_info=True)
+    return _cue_sent
+
+
 # --- Handlers ---
 
 @_kanban_handler("kanban_show")
@@ -876,6 +902,25 @@ def _handle_block(args: dict, **kw) -> str:
                 "instead of parking in todo where the dispatcher would respawn it."
             )
         return _ok_landed(kb, conn, tid, "blocked", **extra)
+
+
+@_kanban_handler("kanban_park")
+def _handle_park(args: dict, **kw) -> str:
+    """Hand the running card back to its retry lane with a handoff comment, no retry spent."""
+    tid = _worker_guard("kanban_park", args)
+    handoff = _redact(_require_text(args, "handoff", "handoff is required — say what is done and the next step"))
+    with _board(args.get("board")) as (kb, conn):
+        task = kb.get_task(conn, tid)
+        _check(task is not None and task.status == "running", f"could not park {tid}: not running")
+        from hermes_cli.kanban_shutdown_park import park_run
+        done = park_run(
+            conn, tid, claim_lock=task.claim_lock, pid=task.worker_pid, run_id=task.current_run_id,
+            reason="worker pause for gateway restart", expected_run_id=_worker_run_id(tid),
+            error_text="worker wrapped up for a gateway restart and parked the card; retry budget untouched",
+        )
+        _check(done is not None, f"could not park {tid}: the run is no longer yours")
+        kb.add_comment(conn, tid, author=_persisted_identity(), body=f"[handoff] {handoff}")
+        return _ok_landed(kb, conn, tid, done["retry_status"])
 
 
 @_kanban_handler("kanban_schedule")
@@ -1358,6 +1403,7 @@ _TOOLS = (
     ("kanban_complete", KANBAN_COMPLETE_SCHEMA, _handle_complete, "✔"),
     ("kanban_block", KANBAN_BLOCK_SCHEMA, _handle_block, "⏸"),
     ("kanban_schedule", KANBAN_SCHEDULE_SCHEMA, _handle_schedule, "⏰"),
+    ("kanban_park", KANBAN_PARK_SCHEMA, _handle_park, "🅿"),
     ("kanban_request_review", KANBAN_REQUEST_REVIEW_SCHEMA, _handle_request_review, "👀"),
     ("kanban_request_changes", KANBAN_REQUEST_CHANGES_SCHEMA, _handle_request_changes, "↩"),
     ("kanban_heartbeat", KANBAN_HEARTBEAT_SCHEMA, _handle_heartbeat, "💓"),
