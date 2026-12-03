@@ -84,7 +84,7 @@ def test_keyless_worker_reads_its_own_profile_home_not_the_default(tmp_path, mon
     the worker's resolution then sees its own key, never the launch (default) profile's."""
     import os
     from gateway.session_managed_worker import _worker_env
-    from tools.environments import local
+    from terminal_backends import local
     monkeypatch.setattr(local, '_HERMES_BIN_DIR', None)  # else resolving it probes the checkout's real manifest.json
     default = tmp_path / '.hermes'
     profile = default / 'profiles' / 'kb5'

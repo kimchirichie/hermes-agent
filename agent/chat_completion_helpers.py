@@ -2276,7 +2276,7 @@ def cleanup_task_resources(agent, task_id: str) -> None:
     # running for the idle-reaper window. release_run_env() stops it when this really was the run's
     # own, non-persistent sandbox; it is a no-op for every local/docker/persistent backend.
     try:
-        from tools.terminal_tool_lifecycle import release_run_env
+        from terminal_backends.lifecycle import release_run_env
         release_run_env(task_id)
     except Exception as e:
         if agent.verbose_logging:
