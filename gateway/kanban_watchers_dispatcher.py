@@ -146,10 +146,19 @@ def _positive_cap(key: str, raw: Any) -> Optional[int]:
     return value
 
 
+def _per_profile_cap(raw: Any) -> Any:
+    # A mapping ({profile: cap, default: cap}) is a valid shape: resolve_per_profile_cap reads it.
+    if isinstance(raw, dict):
+        for name, cap in raw.items():
+            _positive_cap(f"max_in_progress_per_profile.{name}", cap)
+        return raw
+    return _positive_cap("max_in_progress_per_profile", raw)
+
+
 _LIVE_CAP_PARSERS = {
     "max_spawn": _spawn_cap,
     "max_in_progress": lambda raw: _kbd().resolve_max_in_progress(_positive_cap("max_in_progress", raw)),
-    "max_in_progress_per_profile": lambda raw: _positive_cap("max_in_progress_per_profile", raw),
+    "max_in_progress_per_profile": _per_profile_cap,
 }
 
 
