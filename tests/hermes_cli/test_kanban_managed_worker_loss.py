@@ -5,16 +5,25 @@ handshake (claim expired, every recorded pid dead, the owner gateway alive and i
 settled ``terminal/interrupted``). These tests pin the disposition the dispatcher owes every
 lost attempt:
 
-  A1  a killed worker under a live claim is booked ``crashed`` within one tick;
+  A1  a killed worker under a live claim that recorded a failing exit of its own is booked
+      ``crashed`` within one tick;
   A2  an elapsed ``claim_expires`` never leaves the card ``running`` after one tick, even
       with no heartbeat and no pid (and even behind a settled owner receipt);
   A3  every such booking increments ``consecutive_failures``, so ``kanban.failure_limit``
       covers this outcome class and the card blocks at the limit.
+
+A loss that died WITH its owner — the receipt's owner pid is absent, so nothing the card did
+explains it — is booked ``interrupted`` instead and leaves ``consecutive_failures`` alone; see
+``test_a_loss_under_an_absent_owner_is_booked_interrupted_without_charging_the_breaker``.
+Tests that must charge the breaker therefore seed a LIVE owner (``owner_pid=os.getpid()``, this
+test process stands in for the gateway) plus a failing exit of the attempt's own, so the loss is
+attributable to the card rather than to the owner's death.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -69,9 +78,15 @@ class _Board:
         self, tid: str = "t_lost", *, worker_pid=None, record_worker_pid: bool = True,
         claim_expires_in: int = 900, heartbeat_age=None, owner: bool = True,
         admission=("terminal", "interrupted"), worker_lost=None, dead_seconds: int = 120,
-        owner_pid=None,
+        owner_pid=None, exit_code=None,
     ) -> int:
-        """A ``running`` card whose managed worker was lost."""
+        """A ``running`` card whose managed worker was lost.
+
+        ``owner_pid`` names the owner PROCESS the receipt points at (default: absent — the
+        gateway died with the attempt). ``exit_code`` records the attempt's own ``worker_result``,
+        i.e. what the managed interpreter reported for itself: a failing code makes the loss the
+        card's own fault, whatever the owner settled.
+        """
         worker_pid = _absent_pid() if worker_pid is None else int(worker_pid)
         lock = f"{HOST}:{_absent_pid(base=3_900_000)}"
         started = NOW - dead_seconds
@@ -92,6 +107,12 @@ class _Board:
         self.event(tid, run_id, "claimed", {"lock": lock, "expires": NOW + claim_expires_in}, started)
         self.event(tid, run_id, "spawned",
                    {"pid": worker_pid, "started_at": FINGERPRINT} if record_worker_pid else {}, started)
+        if exit_code is not None:
+            # The attempt's own result, as the managed interpreter records it. Only a pid of this
+            # run under this claim speaks for the run (``managed_run_exit_code``).
+            self.event(tid, run_id, "worker_result",
+                       {"pid": worker_pid, "claim_lock": lock, "exit_code": int(exit_code),
+                        "last_output": ""}, started + 4)
         if owner:
             request_id = f'kanban:["default","{tid}",{run_id}]'
             self.event(tid, run_id, "owner_admitted",
@@ -127,7 +148,10 @@ class _Board:
 # --- A1: a killed worker under a LIVE claim is booked crashed within one tick --------------
 
 def test_a_killed_managed_worker_is_disposed_of_within_one_tick(board):
+    # The owner gateway is alive and the attempt reported a failing exit of its own: nothing
+    # about this loss belongs to the owner, so the card carries it.
     run_id = board.running("t_killed", claim_expires_in=900, heartbeat_age=30,
+                           owner_pid=os.getpid(), exit_code=1,
                            worker_lost="managed_worker_failed")
     board.tick(failure_limit=2)
     row, run = board.state("t_killed"), board.run(run_id)
@@ -149,7 +173,7 @@ def test_a_killed_managed_worker_blocks_the_card_at_the_failure_limit(board):
     this path never reads.
     """
     board.running("t_killed", claim_expires_in=900, heartbeat_age=30,
-                  worker_lost="managed_worker_failed")
+                  owner_pid=os.getpid(), exit_code=1, worker_lost="managed_worker_failed")
     board.conn.execute("UPDATE tasks SET consecutive_failures = ? WHERE id = 't_killed'",
                        (kbd.DEFAULT_FAILURE_LIMIT - 1,))
     board.conn.commit()
@@ -163,8 +187,14 @@ def test_a_killed_managed_worker_blocks_the_card_at_the_failure_limit(board):
 
 
 def test_a_lost_worker_that_exited_cleanly_still_charges_the_breaker(board):
-    """rc=0 after a lost managed execution is not a protocol violation: the turn never ran."""
+    """rc=0 after a lost managed execution is not a protocol violation: the turn never ran.
+
+    The owner is alive and settled the admission ``failed`` — its own verdict on the attempt,
+    not the ``interrupted`` it writes for a turn it had to abandon — so the loss is the card's
+    and the breaker must see it.
+    """
     run_id = board.running("t_clean", claim_expires_in=900, heartbeat_age=30,
+                           owner_pid=os.getpid(), admission=("terminal", "failed"),
                            worker_lost="managed_worker_failed")
     # The worker's own exit trailer says rc=0 (the CLI's epilogue after a lost turn).
     log = kb.worker_log_path("t_clean")
@@ -187,6 +217,31 @@ def test_a_lost_worker_that_exited_cleanly_still_charges_the_breaker(board):
         "SELECT kind FROM task_events WHERE task_id='t_clean' AND run_id=?", (run_id,))]
     assert "protocol_violation" not in kinds and "crashed" in kinds
     assert kbd._protocol_violation_streak(board.conn, "t_clean") == 0
+
+
+def test_a_loss_under_an_absent_owner_is_booked_interrupted_without_charging_the_breaker(board):
+    """The deliberate new shape: the attempt died WITH its owner, so the card keeps its budget.
+
+    The receipt names an owner pid that is gone: a gateway SIGKILL/restart took the managed
+    worker down with it, and nothing the card did explains the loss. The run is closed
+    ``interrupted`` and the card returns to its retry lane with ``consecutive_failures``
+    untouched, so a restart cannot burn the retry budget or trip the breaker.
+    """
+    run_id = board.running("t_orphan", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="managed_worker_failed")
+    board.tick(failure_limit=2)
+    row, run = board.state("t_orphan"), board.run(run_id)
+    assert row["status"] == "ready"
+    assert (row["claim_lock"], row["worker_pid"], row["current_run_id"]) == (None, None, None)
+    assert run["outcome"] == "interrupted"
+    assert run["status"] == "interrupted"
+    assert json.loads(run["metadata"])["interrupted"] is True
+    assert row["consecutive_failures"] == 0
+    assert row["last_failure_error"] is None
+    kinds = [r[0] for r in board.conn.execute(
+        "SELECT kind FROM task_events WHERE task_id='t_orphan' AND run_id=?", (run_id,))]
+    assert "interrupted" in kinds and "crashed" not in kinds
+    assert kbd._protocol_violation_streak(board.conn, "t_orphan") == 0
 
 
 def test_a_crash_whose_output_quotes_protocol_violation_is_not_one(board):
@@ -271,7 +326,8 @@ async def test_the_owner_records_the_loss_on_the_board_and_one_tick_disposes_of_
     import asyncio
     from types import SimpleNamespace
     from gateway.session_managed_worker import _record_lost_attempt
-    run_id = board.running("t_owner", claim_expires_in=900, heartbeat_age=30)
+    run_id = board.running("t_owner", claim_expires_in=900, heartbeat_age=30,
+                           owner_pid=os.getpid(), exit_code=1)
     policy = _owner_policy(board, "t_owner", run_id)
     authority = SimpleNamespace()
     for exc, reason in [(RuntimeError(), "managed_worker_stopped"), (RuntimeError(), "stale_generation"),
