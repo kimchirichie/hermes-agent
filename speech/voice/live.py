@@ -37,6 +37,9 @@ SOPHON_LIVE_MODE = "sophon-live"
 DEFAULT_LIVE_MODEL = "gpt-live-1.1"
 DEFAULT_LIVE_VOICE = "marin"
 DEFAULT_LIVE_BASE_URL = "https://api.openai.com/v1"
+# A Cloudflare-fronted base_url (e.g. the LiteLLM HTTPS gateway) bans Python-urllib's default
+# signature with "error code: 1010", which looks exactly like a revoked key. Name the caller.
+LIVE_USER_AGENT = "Hermes-Conduit-Live/1.0"
 # Voices the vendor lists for gpt-live-1 (live-conversations guide) plus the realtime defaults it
 # accepts; free text stays allowed for custom voices.
 GPT_LIVE_VOICES = (
@@ -234,7 +237,8 @@ def create_webrtc_session(sdp_offer: str, history: Optional[list] = None) -> dic
     }).encode("utf-8")
     req = urllib.request.Request(
         f"{base_url}/live/sessions", data=body, method="POST",
-        headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {api_key}"} if api_key else {})})
+        headers={"Content-Type": "application/json", "User-Agent": LIVE_USER_AGENT,
+                 **({"Authorization": f"Bearer {api_key}"} if api_key else {})})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))
