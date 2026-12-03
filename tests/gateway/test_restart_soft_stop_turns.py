@@ -92,6 +92,17 @@ def test_turn_stops_at_the_next_step_boundary_when_a_restart_is_pending(other_ho
     assert agent.iteration_budget.used == 0
 
 
+def test_a_turn_in_a_profile_home_reads_the_flag_published_at_the_root(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    profile_home = root / "profiles" / "ani"
+    profile_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    monkeypatch.delenv("HERMES_RESTART_SOFT_STOP_TURNS", raising=False)
+    _publish(root, True)
+    assert not (profile_home / "gateway_state.json").exists()
+    assert soft_stop_requested(_chat_agent()) is True
+
+
 def test_a_turn_that_has_not_started_is_not_soft_stopped(other_home):
     """A message admitted while the restart waits is still served: only a turn mid-work stops."""
     _publish(other_home, True)

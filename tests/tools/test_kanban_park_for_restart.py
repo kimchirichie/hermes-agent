@@ -64,6 +64,26 @@ def test_cue_only_when_restart_pending_and_only_once(other_board, monkeypatch):
     assert len(agent.steers) == 1 and "kanban_park" in agent.steers[0]
 
 
+def test_a_profile_home_worker_reads_the_flag_the_gateway_publishes_at_the_root(tmp_path, monkeypatch):
+    """One gateway serves every profile and publishes ``restart_requested`` at the launch root; a
+    managed worker runs with ``HERMES_HOME=<root>/profiles/<name>``, where no gateway_state.json is."""
+    from tools import kanban_tools as kt
+    root = tmp_path / "root"
+    profile_home = root / "profiles" / "cs-worker"
+    profile_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    monkeypatch.setenv("HERMES_PROFILE", "cs-worker")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_profile")
+    monkeypatch.setattr(kt, "_cue_sent", False)
+    monkeypatch.setattr(kt, "_is_dispatcher_owned_worker", lambda: True)
+    agent = _Agent()
+
+    _publish(root, True)
+    assert not (profile_home / "gateway_state.json").exists()
+    assert kt.inject_restart_cue_from_env(agent) is True
+    assert len(agent.steers) == 1 and "kanban_park" in agent.steers[0]
+
+
 def test_cue_skipped_for_non_worker(other_board, monkeypatch):
     from tools import kanban_tools as kt
     _tid, home, _ = other_board
