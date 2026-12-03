@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import json
+import re
 
 import pytest
 
@@ -22,6 +23,11 @@ def _render(text, timestamp=STAMP):
 
     return render_user_content_with_timestamp(text, timestamp, tz=get_timezone())
 
+
+def _plain(items):
+    """The model input without the app-set [MODE=...] first line every turn's user message carries."""
+    return [{**item, "content": re.sub(r"\A\[MODE=(?:voice|text)\]\n\n", "", item.get("content", ""))}
+            if item.get("role") == "user" else item for item in items]
 
 
 @pytest.mark.parametrize("timestamps", [False, True])
@@ -134,7 +140,7 @@ def test_full_builder_to_responses_keeps_cross_turn_prefix(responses_agent, tmp_
     assert result["completed"]
     assert len(captured) == 3
     next_input = captured[2]["input"]
-    assert next_input[:len(continuation)] == continuation
+    assert _plain(next_input)[:len(continuation)] == _plain(continuation)
     assert not any("api_content" in item or "timestamp" in item for item in next_input)
     assert any(item.get("encrypted_content") == "synthetic-reasoning" for item in next_input)
     assert any(item.get("phase") == "final_answer" for item in next_input)
