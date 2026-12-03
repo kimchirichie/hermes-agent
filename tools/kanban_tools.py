@@ -705,8 +705,8 @@ def inject_restart_cue_from_env(agent: Any) -> bool:
             or not os.environ.get("HERMES_KANBAN_TASK") or not _is_dispatcher_owned_worker()):
         return False
     try:
-        from gateway.status import read_runtime_status
-        if (read_runtime_status() or {}).get("restart_requested"):
+        from gateway.status import read_host_gateway_status
+        if (read_host_gateway_status() or {}).get("restart_requested"):
             _cue_sent = bool(agent.steer(_PARK_CUE))
     except Exception:
         logger.debug("restart-cue: bridge failed", exc_info=True)

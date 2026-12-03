@@ -57,9 +57,9 @@ def restart_pending() -> bool:
     every turn of the next boot.
     """
     try:
-        from gateway.status import read_runtime_status, runtime_status_is_stale
+        from gateway.status import read_host_gateway_status, runtime_status_is_stale
 
-        record = read_runtime_status()
+        record = read_host_gateway_status()
         if not isinstance(record, dict) or not record.get("restart_requested"):
             return False
         return not runtime_status_is_stale(record)

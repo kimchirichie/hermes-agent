@@ -1181,6 +1181,17 @@ def read_runtime_status(path: Optional[Path] = None) -> Optional[dict[str, Any]]
     return _read_json_file(path or _get_runtime_status_path())
 
 
+def read_host_gateway_status() -> Optional[dict[str, Any]]:
+    """The serving gateway's ``gateway_state.json``, read from a process in ANY profile home.
+
+    One gateway serves every profile and publishes at the launch root, but a managed worker runs
+    with ``HERMES_HOME=<root>/profiles/<name>``, where :func:`read_runtime_status` finds no file.
+    A process that is the gateway itself (home == root) reads the same file either way.
+    """
+    from hermes_constants import get_default_hermes_root
+    return read_runtime_status(Path(get_default_hermes_root()) / _RUNTIME_STATUS_FILE)
+
+
 # Max age of a ``gateway_state.json`` snapshot before its liveness claim is suspect: an older record
 # outlived an ungracefully-killed writer (taskkill /F, OOM, power loss) — or, with the PID alive, the
 # housekeeping thread that re-stamps ``updated_at`` every tick has wedged (#113372). 2x the 60 s
