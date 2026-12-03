@@ -27,10 +27,13 @@ const transport = vi.hoisted(() => ({
   handlers: [] as VoiceLiveHandlers[],
   sessions: [] as Array<{
     announce: ReturnType<typeof vi.fn>
+    close: ReturnType<typeof vi.fn>
     reference: ReturnType<typeof vi.fn>
     speak: ReturnType<typeof vi.fn>
     think: ReturnType<typeof vi.fn>
-  }>
+  }>,
+  // The chat session each constructed transport was told to lease.
+  chatSessions: [] as Array<{ sessionId?: null | string } | null | undefined>
 }))
 
 vi.mock('@/lib/voice-live', async importOriginal => {
@@ -47,8 +50,9 @@ vi.mock('@/lib/voice-live', async importOriginal => {
       speak = vi.fn()
       think = vi.fn()
 
-      constructor(handlers: VoiceLiveHandlers) {
+      constructor(handlers: VoiceLiveHandlers, _owner?: unknown, chatSession?: { sessionId?: null | string } | null) {
         transport.handlers.push(handlers)
+        transport.chatSessions.push(chatSession)
         transport.sessions.push(this)
       }
 
@@ -101,6 +105,7 @@ function resetToasts() {
   clearNotifications()
   transport.failure = null
   transport.handlers.length = 0
+  transport.chatSessions.length = 0
   transport.sessions.length = 0
 }
 
@@ -141,6 +146,74 @@ describe('Voice-live toast copy', () => {
     await failedStart(new Error('Missing local SDP offer'))
 
     expect($notifications.get()[0].message).toBe('Missing local SDP offer')
+  })
+})
+
+describe('GPT-Live chat session lease', () => {
+  beforeEach(resetToasts)
+  afterEach(cleanup)
+
+  it('hands the composer’s chat session to the transport, so create opens its lease', async () => {
+    const hook = renderHook(() =>
+      useVoiceLiveConversation({
+        busy: false,
+        consumePendingResponse: vi.fn(),
+        enabled: true,
+        onSubmit: vi.fn(),
+        pendingResponse: () => null,
+        seedHistory: () => [],
+        sessionId: 'chat-7'
+      })
+    )
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+
+    expect(transport.chatSessions.at(-1)).toEqual({ sessionId: 'chat-7' })
+  })
+
+  it('closes the transport — and with it the lease — when the conversation ends or unmounts', async () => {
+    const hook = renderHook(() =>
+      useVoiceLiveConversation({
+        busy: false,
+        consumePendingResponse: vi.fn(),
+        enabled: true,
+        onSubmit: vi.fn(),
+        pendingResponse: () => null,
+        seedHistory: () => [],
+        sessionId: 'chat-7'
+      })
+    )
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+
+    const session = transport.sessions.at(-1)!
+
+    await act(async () => {
+      await hook.result.current.end()
+    })
+
+    expect(session.close).toHaveBeenCalled()
+
+    // Unmount is the other teardown path (a route change, the window closing).
+    await act(async () => {
+      await hook.result.current.start()
+    })
+
+    const second = transport.sessions.at(-1)!
+
+    act(() => hook.unmount())
+
+    expect(second.close).toHaveBeenCalled()
+  })
+
+  it('mounts without a session id: today’s behaviour, no lease named', async () => {
+    await openSession()
+
+    expect(transport.chatSessions.at(-1)).toEqual({ sessionId: null })
   })
 })
 

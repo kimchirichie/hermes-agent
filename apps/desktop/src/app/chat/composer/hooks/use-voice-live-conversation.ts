@@ -94,6 +94,10 @@ interface VoiceLiveConversationOptions {
   /** Names of tools currently running in the turn (quiet progress for the voice). */
   activeToolLabel?: () => null | string
   beforeMicOpen?: () => Promise<void> | void
+  /** The chat session this voice layer speaks for: its voice lease opens on the
+   *  session-create call and closes at teardown, so background completions are
+   *  spoken from the first second and never linger after the hang-up. */
+  sessionId?: null | string
 }
 
 /** Consecutive fragments of one speaker, joined in arrival order. Deltas arrive
@@ -276,7 +280,8 @@ export function useVoiceLiveConversation({
   consumePendingResponse,
   seedHistory,
   activeToolLabel,
-  beforeMicOpen
+  beforeMicOpen,
+  sessionId
 }: VoiceLiveConversationOptions) {
   const { t } = useI18n()
   const voiceCopy = t.notifications.voice
@@ -300,6 +305,11 @@ export function useVoiceLiveConversation({
   const { connectionId: ownerConnectionId, profile: ownerProfile } = useComposerScope()
   const ownerRef = useRef({ connectionId: ownerConnectionId, profile: ownerProfile })
   ownerRef.current = { connectionId: ownerConnectionId, profile: ownerProfile }
+  // The chat session the lease is opened for. A ref because the long-lived
+  // start closure must read the session the composer shows NOW (a new chat
+  // created while the mic is open), not the one it first rendered with.
+  const chatSessionRef = useRef<null | string>(sessionId ?? null)
+  chatSessionRef.current = sessionId ?? null
   // Bumped by every start/end so an in-flight start() that lost the race
   // (StrictMode double-effect, quick toggle) closes its session instead of
   // leaving a second billed one running.
@@ -642,7 +652,8 @@ export function useVoiceLiveConversation({
           refreshStatus()
         }
       },
-      ownerRef.current
+      ownerRef.current,
+      { sessionId: chatSessionRef.current }
     )
 
     sessionRef.current = session
