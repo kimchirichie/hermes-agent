@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { isBackchannel, isDetailsRequest, parseVoiceReply, speakableDetails } from './voice-live-reply'
+import { isBackchannel, isDetailsRequest, parseVoiceReply, speakableDetails, spokenHeadline } from './voice-live-reply'
 
 describe('parseVoiceReply', () => {
   it('splits the directive from the detail card at the --- line', () => {
@@ -106,5 +106,60 @@ describe('details and backchannel', () => {
     for (const turn of ['wait', 'no skip the archive', 'start the import now', 'what is the total today']) {
       expect(isBackchannel(turn)).toBe(false)
     }
+  })
+
+  it('treats a vendor caption for non-speech as a murmur, not words', () => {
+    for (const caption of ['[mouth noise]', '(laughs)', '[silence] [laughs]', ' [mouth noise] ']) {
+      expect(isBackchannel(caption)).toBe(true)
+    }
+
+    expect(isBackchannel('[unclear] dispatch the subagent')).toBe(false)
+  })
+})
+
+// Bug 1: a turn that finishes while the voice chat is open but no delegation is
+// waiting on it (async subagent batch, background process) has no `DONE:`
+// contract — it still has to reach the speaker as a short headline.
+describe('spokenHeadline', () => {
+  it('keeps the directive headline of a voice turn and drops the detail card', () => {
+    expect(spokenHeadline('DONE: Wired the full package.\n---\n4 files, 12 tests, journey 1285')).toBe(
+      'Wired the full package.'
+    )
+  })
+
+  it('reduces plain prose to its first sentence or two', () => {
+    const text =
+      'Subagent two finished the wire-up. It added twelve tests and ran them. The remaining task is still going.'
+
+    expect(spokenHeadline(text)).toBe('Subagent two finished the wire-up. It added twelve tests and ran them.')
+  })
+
+  it('strips markdown, tables, links and ids', () => {
+    const text = [
+      '## Background task finished',
+      '',
+      '| Task | Result |',
+      '| --- | --- |',
+      '| wire | ok |',
+      '',
+      '**Finished**: the package is wired — see [the log](https://example.com/log.txt). Card t_54aa843d, order 48213.'
+    ].join('\n')
+
+    const spoken = spokenHeadline(text)
+
+    expect(spoken).toContain('Background task finished')
+    expect(spoken).not.toMatch(/[|#*]|https?:|t_54aa843d|48213/)
+  })
+
+  it('says nothing when the text has no speakable prose', () => {
+    expect(spokenHeadline('```\npnpm test\n```')).toBe('')
+    expect(spokenHeadline('')).toBe('')
+  })
+
+  it('caps the headline at the limit without leaving half a word', () => {
+    const spoken = spokenHeadline(`DONE: ${'word '.repeat(200)}`, 60)
+
+    expect(spoken.length).toBeLessThanOrEqual(60)
+    expect(spoken).not.toMatch(/wor$/)
   })
 })

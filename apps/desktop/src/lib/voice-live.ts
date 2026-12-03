@@ -60,8 +60,10 @@ export interface LiveTranscriptFragment {
 
 export interface VoiceLiveHandlers {
   /** GPT-Live asked the backend (Hermes) for help. `context` is the recent
-   *  transcript window, newest last — the delegation itself carries no text. */
-  onDelegation: (delegationId: string, context: LiveTranscriptFragment[]) => void
+   *  transcript window, newest last — the delegation itself carries no text.
+   *  `utterance` is only what was said since the previous delegation fired, so
+   *  the turn text never re-carries words an earlier delegation already took. */
+  onDelegation: (delegationId: string, context: LiveTranscriptFragment[], utterance?: LiveTranscriptFragment[]) => void
   /** Vendor-side error. `fatal` when the session is gone. */
   onError: (message: string, fatal: boolean) => void
   /** `session.closed` arrived (or the transport dropped without it). */
@@ -240,6 +242,9 @@ export class VoiceLiveSession {
   /** The delegation currently being answered by Hermes; late results for an
    *  older id are dropped by the conversation hook. */
   activeDelegationId: null | string = null
+  /** `endMs` of the newest transcript fragment when the last delegation was
+   *  created: the next delegation's utterance window starts after it. */
+  private delegatedThroughMs = -1
 
   constructor(handlers: VoiceLiveHandlers, owner: null | OwnerScope = null) {
     this.handlers = handlers
@@ -342,7 +347,12 @@ export class VoiceLiveSession {
       transport?: { sdp: string; type: string }
     }>({
       ...ownerScoped(this.owner ?? undefined),
-      body: { history, sdp },
+      // `voice_active` is optional metadata for the gateway (a live voice
+      // connection is open for this session, so background results may be
+      // shaped for speaking). The request model ignores unknown fields, so an
+      // older gateway is unaffected; `prompt.submit` refuses unknown params, so
+      // this is the one place Desktop can declare it without a contract change.
+      body: { history, sdp, voice_active: true },
       method: 'POST',
       path: '/api/audio/voice-live/session',
       timeoutMs: 45_000
@@ -430,8 +440,20 @@ export class VoiceLiveSession {
         const id = event.delegation?.id
 
         if (id) {
+          const context = this.contextWindow()
+          const newest = context.at(-1)?.endMs ?? 0
+          // The words this delegation is about: everything said since the last
+          // one fired. A backchannel interjection is bridged by the conversation
+          // hook, which owns the reply contract. Fragments without vendor
+          // timestamps cannot be floored — the whole window is the utterance.
+          const utterance = newest > 0 ? context.filter(fragment => fragment.endMs > this.delegatedThroughMs) : context
+
+          if (newest > 0) {
+            this.delegatedThroughMs = Math.max(this.delegatedThroughMs, newest)
+          }
+
           this.activeDelegationId = id
-          this.handlers.onDelegation(id, this.contextWindow())
+          this.handlers.onDelegation(id, context, utterance)
         }
 
         return
@@ -474,16 +496,51 @@ export class VoiceLiveSession {
     }
   }
 
-  /** A result the voice should say aloud (paraphrased). */
-  speak(delegationId: null | string, content: string): void {
+  /** A result the voice should say aloud (paraphrased). Returns whether any
+   *  chunk reached the data channel. */
+  speak(delegationId: null | string, content: string): boolean {
+    let sent = false
+
     for (const chunk of chunkForCommentary(content)) {
-      this.send({
-        content: chunk,
-        delegation_id: delegationId,
-        event_id: this.nextEventId('say'),
-        type: 'session.commentary.append'
-      })
+      sent =
+        this.send({
+          content: chunk,
+          delegation_id: delegationId,
+          event_id: this.nextEventId('say'),
+          type: 'session.commentary.append'
+        }) || sent
     }
+
+    return sent
+  }
+
+  /**
+   * A result that arrived OUTSIDE a delegation — an async subagent batch or a
+   * background process finishing while the voice chat is open — so there is no
+   * `delegation_id` to report it under. `session.commentary.append` with
+   * `delegation_id: null` is the documented way for the application to steer a
+   * live session (live-delegation, "Steer the live conversation from your
+   * application"); the headline is spoken, the detail card rides a
+   * `thinking.append` reference the voice may answer from but never reads
+   * aloud on arrival.
+   *
+   * The caller owns the "no delegation in flight" gate: mid-delegation, the
+   * turn's own settle path is what speaks.
+   */
+  announce(headline: string, details?: string): boolean {
+    const text = headline.replace(/\s+/g, ' ').trim()
+
+    if (!text) {
+      return false
+    }
+
+    const sent = this.speak(null, text)
+
+    if (details?.trim()) {
+      this.reference(null, details)
+    }
+
+    return sent
   }
 
   /** Silent reference for later questions: `thinking.append` is never read aloud on arrival

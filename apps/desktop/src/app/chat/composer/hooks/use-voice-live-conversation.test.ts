@@ -6,7 +6,14 @@ import { en } from '@/i18n/en'
 import { chunkForCommentary, toLiveHistory, type VoiceLiveHandlers } from '@/lib/voice-live'
 import { $notifications, clearNotifications } from '@/store/notifications'
 
-import { delegationPrompt, MAX_SILENT_MS, PROGRESS_LABEL, useVoiceLiveConversation, WORKING_LINES } from './use-voice-live-conversation'
+import {
+  collectUtterance,
+  delegationPrompt,
+  MAX_SILENT_MS,
+  PROGRESS_LABEL,
+  useVoiceLiveConversation,
+  WORKING_LINES
+} from './use-voice-live-conversation'
 
 // The live-voice toasts must not show machine strings — neither the wire close
 // reasons (`connection_lost`, `closed`) nor the raw `DOMException` text a denied
@@ -18,7 +25,12 @@ import { delegationPrompt, MAX_SILENT_MS, PROGRESS_LABEL, useVoiceLiveConversati
 const transport = vi.hoisted(() => ({
   failure: null as unknown,
   handlers: [] as VoiceLiveHandlers[],
-  sessions: [] as Array<{ reference: ReturnType<typeof vi.fn>; speak: ReturnType<typeof vi.fn>; think: ReturnType<typeof vi.fn> }>
+  sessions: [] as Array<{
+    announce: ReturnType<typeof vi.fn>
+    reference: ReturnType<typeof vi.fn>
+    speak: ReturnType<typeof vi.fn>
+    think: ReturnType<typeof vi.fn>
+  }>
 }))
 
 vi.mock('@/lib/voice-live', async importOriginal => {
@@ -27,6 +39,7 @@ vi.mock('@/lib/voice-live', async importOriginal => {
   return {
     ...actual,
     VoiceLiveSession: class {
+      announce = vi.fn()
       close = vi.fn()
       instruct = vi.fn()
       reference = vi.fn()
@@ -224,11 +237,7 @@ describe('GPT-Live reply contract', () => {
     return {
       handlers: transport.handlers.at(-1) as VoiceLiveHandlers,
       hook,
-      session: transport.sessions.at(-1) as {
-        reference: ReturnType<typeof vi.fn>
-        speak: ReturnType<typeof vi.fn>
-        think: ReturnType<typeof vi.fn>
-      }
+      session: transport.sessions.at(-1)!
     }
   }
 
@@ -591,3 +600,278 @@ describe('GPT-Live reply contract', () => {
     expect(hook.result.current.status).toBe('idle')
   })
 })
+
+// Bug 2: the submitted prompt was the LAST fragment run only, so a thought
+// split around a backchannel ("Please dispatch a subagent" / "Mm-hmm." /
+// "to wire the full package") submitted as its second half alone.
+describe('GPT-Live request text: every utterance of the one request', () => {
+  const said = (speaker: 'assistant' | 'user', text: string, startMs: number, endMs: number) => ({
+    endMs,
+    speaker,
+    startMs,
+    text
+  })
+
+  it('joins a request split around a backchannel and drops the murmur', () => {
+    expect(
+      collectUtterance([
+        said('user', 'Please dispatch a subagent', 0, 1_000),
+        said('assistant', 'Mm-hmm.', 1_000, 1_500),
+        said('user', 'to wire the full package', 1_500, 2_500)
+      ])
+    ).toBe('Please dispatch a subagent to wire the full package')
+  })
+
+  it('bridges a mouth-noise caption as if nothing was said', () => {
+    expect(
+      collectUtterance([
+        said('user', 'Production still looks stale', 0, 1_000),
+        said('assistant', '[mouth noise]', 1_000, 1_500),
+        said('user', 'so redeploy the worker', 1_500, 2_500)
+      ])
+    ).toBe('Production still looks stale so redeploy the worker')
+  })
+
+  it('stops at the voice assistant’s last real answer, so an earlier request stays out', () => {
+    expect(
+      collectUtterance([
+        said('user', 'what is the total', 0, 1_000),
+        said('assistant', 'The total is four thousand dollars.', 1_000, 2_000),
+        said('user', 'now push it to production', 2_000, 3_000)
+      ])
+    ).toBe('now push it to production')
+  })
+
+  it('does not stutter when the vendor re-sends an overlap', () => {
+    expect(
+      collectUtterance([
+        said('user', 'wire the full package', 0, 1_000),
+        said('user', 'the full package and the tests', 1_000, 2_000)
+      ])
+    ).toBe('wire the full package and the tests')
+
+    expect(
+      collectUtterance([said('user', 'send it now', 0, 1_000), said('user', 'send it now', 1_000, 2_000)])
+    ).toBe('send it now')
+  })
+
+  it('keeps a short steer, which is a request even at one word', () => {
+    expect(collectUtterance([said('user', 'wait', 0, 1_000)])).toBe('wait')
+  })
+
+  it('falls back to the last thing said when the window holds nothing speakable', () => {
+    const { prompt } = delegationPrompt([said('user', 'Mm-hmm.', 0, 1_000)])
+
+    expect(prompt).toBe('Mm-hmm.')
+  })
+})
+
+// Bug 1: a result that arrives while the voice chat is open but no delegation is
+// waiting on it (async subagent batch, background process) used to land in text
+// chat in silence.
+describe('GPT-Live announcement of a result nobody delegated', () => {
+  type Reply = null | { id: string; interrupted?: boolean; pending: boolean; text: string }
+
+  beforeEach(() => {
+    resetToasts()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+    resetToasts()
+  })
+
+  /** The composer's reply seam as the hook sees it: the newest unspoken turn, and
+   *  a consume that claims it. `keep` models a stale reader that hands the same
+   *  turn back on every poll. */
+  function replyStore(initial: Reply, keep = false) {
+    let current = initial
+    const consumed: string[] = []
+
+    return {
+      consumed,
+      consumePendingResponse: () => {
+        if (current) {
+          consumed.push(current.id)
+        }
+
+        if (!keep) {
+          current = null
+        }
+      },
+      pendingResponse: () => current,
+      set: (next: Reply) => {
+        current = next
+      }
+    }
+  }
+
+  async function open(options: {
+    onSubmit?: (text: string, voiceContext: string) => Promise<void> | void
+    store: ReturnType<typeof replyStore>
+  }) {
+    const hook = renderHook(() =>
+      useVoiceLiveConversation({
+        busy: false,
+        consumePendingResponse: options.store.consumePendingResponse,
+        enabled: true,
+        onSubmit: options.onSubmit ?? vi.fn(),
+        pendingResponse: options.store.pendingResponse,
+        seedHistory: () => []
+      })
+    )
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+
+    return {
+      handlers: transport.handlers.at(-1) as VoiceLiveHandlers,
+      hook,
+      session: transport.sessions.at(-1)!
+    }
+  }
+
+  const advance = (ms: number) =>
+    act(async () => {
+      vi.advanceTimersByTime(ms)
+    })
+
+  const said = (speaker: 'assistant' | 'user', text: string, startMs: number, endMs: number) => ({
+    endMs,
+    speaker,
+    startMs,
+    text
+  })
+
+  it('submits every utterance of a split request, not just the last fragment', async () => {
+    const onSubmit = vi.fn()
+    const { handlers } = await open({ onSubmit, store: replyStore(null) })
+
+    act(() =>
+      handlers.onDelegation('del-split', [
+        said('user', 'Please dispatch a subagent', 0, 1_000),
+        said('assistant', 'Mm-hmm.', 1_000, 1_500),
+        said('user', 'to wire the full package', 1_500, 2_500)
+      ])
+    )
+
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+    expect(onSubmit).toHaveBeenCalledWith(
+      'Please dispatch a subagent to wire the full package',
+      expect.stringContaining('User: Please dispatch a subagent')
+    )
+  })
+
+  it('does not re-submit words the previous delegation already took', async () => {
+    const onSubmit = vi.fn()
+    const store = replyStore(null)
+    const { handlers } = await open({ onSubmit, store })
+
+    const first = [said('user', 'dispatch the package', 0, 1_000)]
+    act(() => handlers.onDelegation('del-1', first, first))
+
+    store.set({ id: 'r1', pending: false, text: 'DONE: Dispatched.' })
+    await advance(400)
+    store.set(null)
+
+    // The session floors the next window at the previous delegation, so the
+    // first request's words are not in it — only the answer and the new words.
+    const context = [
+      ...first,
+      said('assistant', 'Done, the package is wired.', 1_000, 2_000),
+      said('user', 'now run the tests', 2_000, 3_000)
+    ]
+
+    act(() => handlers.onDelegation('del-2', context, context.slice(1)))
+
+    expect(onSubmit).toHaveBeenCalledTimes(2)
+    expect(onSubmit).toHaveBeenLastCalledWith('now run the tests', expect.stringContaining('User: dispatch the package'))
+  })
+
+  it('speaks a result nobody asked for, once the voice chat is open', async () => {
+    const store = replyStore(null)
+    const { session } = await open({ store })
+
+    store.set({
+      id: 'r-bg',
+      pending: false,
+      text: 'DONE: Both subagents finished — the package is wired.\n---\n4 files, 12 tests'
+    })
+    await advance(600)
+
+    expect(session.announce).toHaveBeenCalledTimes(1)
+    expect(session.announce).toHaveBeenCalledWith('Both subagents finished — the package is wired.', '4 files, 12 tests')
+    // Not a delegation result: nothing rides the delegation channel, and the
+    // "not confirmed" settle path never runs for it.
+    expect(session.speak).not.toHaveBeenCalled()
+    expect(store.consumed).toEqual(['r-bg'])
+  })
+
+  it('never announces the same message twice, even when the reader hands it back', async () => {
+    const store = replyStore(null, true)
+    const { session } = await open({ store })
+
+    store.set({ id: 'r-bg', pending: false, text: 'Two subagents finished the wire-up.' })
+    await advance(2_000)
+
+    expect(session.announce).toHaveBeenCalledTimes(1)
+  })
+
+  it('stays quiet for the reply that was already on screen when the chat opened', async () => {
+    const store = replyStore({ id: 'r-old', pending: false, text: 'DONE: Old news.' })
+    const { session } = await open({ store })
+
+    await advance(1_000)
+
+    expect(session.announce).not.toHaveBeenCalled()
+  })
+
+  it('does not announce a turn that is still streaming', async () => {
+    const store = replyStore(null)
+    const { session } = await open({ store })
+
+    store.set({ id: 'r-live', pending: true, text: 'Subagent one is ' })
+    await advance(1_000)
+
+    expect(session.announce).not.toHaveBeenCalled()
+
+    store.set({ id: 'r-live', pending: false, text: 'Subagent one is done. It wrote the tests.' })
+    await advance(600)
+
+    expect(session.announce).toHaveBeenCalledTimes(1)
+    expect(session.announce).toHaveBeenCalledWith('Subagent one is done. It wrote the tests.', undefined)
+  })
+
+  it('speaks a plain completion as a short headline with no markdown, table or id in it', async () => {
+    const store = replyStore(null)
+    const { session } = await open({ store })
+
+    store.set({
+      id: 'r-md',
+      pending: false,
+      text: '## Two subagents finished\n\n| Task | Result |\n| --- | --- |\n| wire | ok |\n\nThey wrote the tests and pushed the branch.'
+    })
+    await advance(600)
+
+    const [headline] = session.announce.mock.calls[0] as [string]
+
+    expect(headline).toContain('Two subagents finished')
+    expect(headline).not.toMatch(/[|#]/)
+  })
+
+  it('leaves the speaking to the delegation while one is in flight', async () => {
+    const store = replyStore(null)
+    const { handlers, session } = await open({ store })
+
+    act(() => handlers.onDelegation('del-x', [said('user', 'do it', 0, 1_000)]))
+    store.set({ id: 'r1', pending: false, text: 'DONE: Done it.' })
+    await advance(600)
+
+    expect(session.announce).not.toHaveBeenCalled()
+    expect(session.speak).toHaveBeenCalledWith('del-x', 'Done it.')
+  })
+})
+
