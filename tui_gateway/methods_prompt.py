@@ -906,6 +906,12 @@ def _(rid, params: dict) -> dict:
     # live-voice delegation is MODE=voice with its newest transcript; anything else is MODE=text.
     from gateway.session_surface import turn_mode
     mode = turn_mode(params.get("surface"), params.get("voice_context"), params.get("voice_turn"))
+    if mode.surface == "voice-live":
+        # Traffic is liveness: a live-voice turn keeps this session's voice lease warm (and opens one
+        # for a client that reconnected without a fresh session exchange), so a background completion
+        # landing during the conversation is still spoken instead of lapsing to text.
+        from gateway.active_voice import touch_session
+        touch_session(sid, session.get("session_key") or "")
     has_truncation = any(params.get(k) is not None for k in _TRUNCATION_PARAMS)
     if has_truncation and isinstance(text, str):
         # A rewind replays what the transcript shows: re-expand a skill invocation or

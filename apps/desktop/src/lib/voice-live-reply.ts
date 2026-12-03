@@ -48,6 +48,7 @@ const FILED_NUMBER_RE = /\b(filed|created|opened|logged)\s*:?\s*#?\d{3,}\b/gi
 
 // A progress claim next to a result contradicts it ("not done yet. DONE: ..."); a headline carries the result only.
 const PROGRESS_PHRASE = '(?:hermes is working|not done yet|still working(?: on it)?|still on it|working on it|taking a bit longer)'
+
 // Only a sentence made of nothing but progress phrases goes; "The refund is still working through Stripe." is content.
 const PROGRESS_SENTENCE_RE = new RegExp(
   `(?:^|(?<=[.!?]\\s))\\s*${PROGRESS_PHRASE}(?:[,;\\s]+(?:and\\s+)?${PROGRESS_PHRASE})*\\s*(?:[.!?]+\\s*|$)`,
@@ -100,8 +101,19 @@ const STEER_WORDS = new Set(['no', 'wait', 'hold', 'dont', "don't", 'cancel', 'u
   'status', 'approve', 'approved', 'deny', 'reject', 'confirm', 'refund', 'send', 'retry', 'faster', 'stop'
 ])
 
-/** A fragment of about three words or fewer that steers nothing. */
+/** Only vendor captions for non-speech: "[mouth noise]", "(laughs)", "[silence] [laughs]". */
+const ANNOTATION_ONLY_RE = /^(?:\s*[[(][^\])]*[\])]\s*[.,!?]*)+$/
+
+/**
+ * A fragment of about three words or fewer that steers nothing. A caption for
+ * non-speech ("[mouth noise]", "(laughs)") is not words at all — the vendor
+ * writes it in brackets and it must never reach a submitted request.
+ */
 export function isBackchannel(utterance: string): boolean {
+  if (ANNOTATION_ONLY_RE.test(utterance)) {
+    return true
+  }
+
   const words = utterance
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s'-]/gu, ' ')
@@ -117,6 +129,59 @@ export function isBackchannel(utterance: string): boolean {
   }
 
   return words.length === 1 || words.every(word => BACKCHANNEL_WORDS.has(word))
+}
+
+const SENTENCE_SPLIT_RE = /(?<=[.!?])\s+/
+
+/** Cut `text` to `limit` without leaving half a word behind. */
+function capAtWords(text: string, limit: number): string {
+  if (text.length <= limit) {
+    return text
+  }
+
+  const cut = text.slice(0, limit)
+  const space = cut.lastIndexOf(' ')
+
+  return (space > limit * 0.6 ? cut.slice(0, space) : cut).replace(/[\s,;:.!?–—-]+$/, '')
+}
+
+/** The first one or two sentences that fit `limit`: a headline, never a wall of text. */
+function headlineSentences(text: string, limit: number): string {
+  let out = ''
+
+  for (const sentence of text.split(SENTENCE_SPLIT_RE).filter(Boolean).slice(0, 2)) {
+    const candidate = out ? `${out} ${sentence}` : sentence
+
+    if (candidate.length > limit) {
+      break
+    }
+
+    out = candidate
+  }
+
+  return capAtWords(out || text, limit)
+}
+
+/**
+ * What the voice says aloud for a turn that arrived OUTSIDE a delegation: an
+ * async subagent batch or background process finishing while the voice chat is
+ * open, or a text reply landing mid-call. Those turns carry no `DONE:`
+ * contract to trust, so a voice turn keeps its directive headline and anything
+ * else is reduced to its first sentence or two of speakable prose (markdown,
+ * tables, ids, links and code are stripped by `sanitizeTextForSpeech`, and the
+ * `scrubSpoken` id/progress rewrites apply on top). Empty when nothing is
+ * speakable — the caller then stays silent rather than inventing a headline.
+ */
+export function spokenHeadline(text: string, limit = SPOKEN_LIMIT): string {
+  const reply = parseVoiceReply(text)
+
+  if (reply.spoken) {
+    return capAtWords(reply.spoken, limit)
+  }
+
+  const prose = scrubSpoken(sanitizeTextForSpeech(text))
+
+  return prose ? headlineSentences(prose, limit) : ''
 }
 
 function kindOf(label: string): VoiceReplyKind {

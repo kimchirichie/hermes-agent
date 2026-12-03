@@ -30,6 +30,7 @@ from hermes_cli.web_models import (
     STTLeaseRequest,
     TTSSpeakRequest,
     TTSLeaseRequest,
+    VoiceLiveCloseRequest,
     VoiceLiveSessionRequest,
 )
 from typing import Any, Dict, Optional
@@ -210,7 +211,28 @@ async def create_voice_live_session(payload: VoiceLiveSessionRequest, profile: O
         raise HTTPException(status_code=503, detail=client_error(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=client_error(exc))
+    # The chat session this voice layer speaks for now has the microphone open: its background
+    # turns are spoken until the close endpoint (or the lease) ends it. After the vendor accepts,
+    # so a failed exchange never leaves a lease behind. A client that names no session (today's
+    # renderer sends only ``voice_active``) opens the lease on its first live-voice turn instead —
+    # ``prompt.submit`` with the ``voice-live`` surface — so nothing here is required for the fix.
+    from gateway.active_voice import open_session
+    if not open_session(payload.session_id, payload.session_key) and payload.voice_active:
+        _log.debug("voice-live session created without a chat session id: the lease opens on the "
+                   "first voice-live turn")
     return {"ok": True, **result}
+
+
+@router.post("/api/audio/voice-live/session/close")
+async def close_voice_live_session(payload: VoiceLiveCloseRequest, profile: Optional[str] = None):
+    """The renderer's voice session ended: the chat session's turns revert to MODE=text at once.
+
+    Idempotent and cheap (in-memory lease), so a client may call it on every teardown path — a
+    client that never calls it is covered by the lease's TTL.
+    """
+    from gateway.active_voice import close_session
+    closed = close_session(payload.session_id, payload.session_key)
+    return {"ok": True, "closed": closed}
 
 
 def _elevenlabs_voice_label(voice: dict[str, Any]) -> str:

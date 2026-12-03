@@ -9,7 +9,8 @@ import {
   isDetailsRequest,
   NOT_CONFIRMED_LINE,
   parseVoiceReply,
-  speakableDetails
+  speakableDetails,
+  spokenHeadline
 } from '@/lib/voice-live-reply'
 import { isVoiceStopCommand } from '@/lib/voice-stop-word'
 import { notify, notifyError } from '@/store/notifications'
@@ -23,6 +24,9 @@ import type { ConversationStatus } from './use-voice-conversation'
 /** How long a sent delegation may sit before the gateway shows the turn running;
  *  past it, with no reply either, the voice says not confirmed. */
 const SUBMIT_SETTLE_GRACE_MS = 15_000
+/** How often a reply that no delegation is waiting on is looked for (an async
+ *  subagent batch or background process finishing mid-call). */
+const ANNOUNCE_POLL_MS = 500
 /** Quiet after the last user transcript fragment before the utterance is judged
  *  as a whole ("stop" ends the chat; "stop the container" is a request). */
 const UTTERANCE_SETTLE_MS = 1_500
@@ -43,11 +47,11 @@ export const WORKING_LINES: ReadonlyArray<{ afterMs: number; text: string }> = [
 export const MAX_SILENT_MS = 180_000
 /** The tool-label `think()` cancels every pending automatic acknowledgement in
  *  the session, so it waits until the acknowledgement had its chance. Keep in
- *  step with `ACKNOWLEDGEMENT_DELAY_MS` in tools/voice_live.py. */
+ *  step with `ACKNOWLEDGEMENT_DELAY_MS` in speech/voice/live.py. */
 const TOOL_THINK_AFTER_MS = 1_500
 
 /** Sent to the voice model once, when the delegation shows a real progress signal. The base
- *  prompt (tools/voice_live.py LIVE_PERSONA) says this label is the only thing that counts
+ *  prompt (speech/voice/live.py LIVE_PERSONA) says this label is the only thing that counts
  *  as progress. Keep the two in step. */
 export const PROGRESS_LABEL = '[progress] The request is running. Not done yet.'
 
@@ -92,31 +96,142 @@ interface VoiceLiveConversationOptions {
   beforeMicOpen?: () => Promise<void> | void
 }
 
-/** Turn transcript fragments into the Hermes turn: `prompt` is what the user
- *  last said (the persisted user row), `context` the recent spoken exchange
- *  that rides the model input only (see speech/voice/live.py). */
-export function delegationPrompt(context: LiveTranscriptFragment[]): { context: string; prompt: string } {
+/** Consecutive fragments of one speaker, joined in arrival order. Deltas arrive
+ *  mid-word, so they concatenate raw — except when the vendor re-states words
+ *  the transcript already holds (an overlap), which would stutter. */
+function appendFragment(text: string, delta: string): string {
+  if (!delta) {
+    return text
+  }
+
+  if (text.endsWith(delta)) {
+    return text
+  }
+
+  const words = text.split(' ')
+  const next = delta.split(' ')
+
+  for (let size = Math.min(words.length, next.length); size >= OVERLAP_MIN_WORDS; size -= 1) {
+    if (words.slice(-size).join(' ').toLowerCase() === next.slice(0, size).join(' ').toLowerCase()) {
+      return `${text} ${next.slice(size).join(' ')}`
+    }
+  }
+
+  return text + delta
+}
+
+function mergeTurns(fragments: LiveTranscriptFragment[]): Array<{ speaker: 'assistant' | 'user'; text: string }> {
   const turns: Array<{ speaker: 'assistant' | 'user'; text: string }> = []
 
-  for (const fragment of context) {
+  for (const fragment of fragments) {
     const last = turns.at(-1)
 
     if (last && last.speaker === fragment.speaker) {
-      last.text += fragment.text
+      last.text = appendFragment(last.text, fragment.text)
     } else {
       turns.push({ speaker: fragment.speaker, text: fragment.text })
     }
   }
 
-  const lastUser = [...turns].reverse().find(turn => turn.speaker === 'user')
-  const prompt = (lastUser?.text ?? '').replace(/\s+/g, ' ').trim()
+  return turns.map(turn => ({ speaker: turn.speaker, text: turn.text.replace(/\s+/g, ' ').trim() }))
+}
+
+/** Fewest words an overlapping head/tail must share before it is treated as one
+ *  phrase the vendor transcribed twice. */
+const OVERLAP_MIN_WORDS = 2
+
+/** Join the pieces of one thought: an exact repeat is dropped and a tail the
+ *  next piece repeats as its head is said once (ASR re-sends the overlap). */
+function joinUtterances(parts: string[]): string {
+  let out = ''
+
+  for (const part of parts) {
+    if (!out) {
+      out = part
+
+      continue
+    }
+
+    if (part.split(' ').length > 1 && out.includes(part)) {
+      continue
+    }
+
+    const words = out.split(' ')
+    const next = part.split(' ')
+    const max = Math.min(words.length, next.length)
+    let overlap = 0
+
+    for (let size = max; size >= OVERLAP_MIN_WORDS; size -= 1) {
+      if (words.slice(-size).join(' ').toLowerCase() === next.slice(0, size).join(' ').toLowerCase()) {
+        overlap = size
+
+        break
+      }
+    }
+
+    const tail = next.slice(overlap).join(' ')
+
+    if (tail) {
+      out = `${out} ${tail}`
+    }
+  }
+
+  return out
+}
+
+/**
+ * The user's own words for one delegation: every user turn said since the last
+ * delegation fired (or since the voice's last substantive answer, when no
+ * delegation boundary is known), with the short interjections the voice model
+ * replies with in between bridged out.
+ *
+ * The visible prompt used to be the LAST fragment run alone, so a thought
+ * split around a backchannel — "Please dispatch a subagent" / "Mm-hmm." /
+ * "to wire the full package" — submitted as "to wire the full package" and the
+ * first half of the request vanished. Backchannels stay in the transcript
+ * window (the voice's context), never in the submitted request.
+ */
+export function collectUtterance(utterance: LiveTranscriptFragment[]): string {
+  const collected: string[] = []
+
+  for (const turn of mergeTurns(utterance).reverse()) {
+    if (turn.speaker === 'assistant') {
+      // The voice's murmur is heard already (Rick heard it); a real answer is
+      // the boundary: anything before it belonged to an earlier request.
+      if (isBackchannel(turn.text)) {
+        continue
+      }
+
+      break
+    }
+
+    if (turn.text && !isBackchannel(turn.text)) {
+      collected.unshift(turn.text)
+    }
+  }
+
+  return joinUtterances(collected)
+}
+
+/** Turn transcript fragments into the Hermes turn: `prompt` is everything the
+ *  user said for this request (the persisted user row), `context` the recent
+ *  spoken exchange that rides the model input only (see speech/voice/live.py). */
+export function delegationPrompt(
+  context: LiveTranscriptFragment[],
+  utterance: LiveTranscriptFragment[] = context
+): { context: string; prompt: string } {
+  const turns = mergeTurns(context)
+  const spoken = collectUtterance(utterance)
+  // The last thing the user said, whatever it was: a pure murmur stays a murmur
+  // so the busy path can recognise it, instead of turning into transcript noise.
+  const lastUser = [...turns].reverse().find(turn => turn.speaker === 'user')?.text ?? ''
 
   const transcript = turns
-    .map(turn => `${turn.speaker === 'user' ? 'User' : 'Voice assistant'}: ${turn.text.replace(/\s+/g, ' ').trim()}`)
+    .map(turn => `${turn.speaker === 'user' ? 'User' : 'Voice assistant'}: ${turn.text}`)
     .filter(line => !line.endsWith(': '))
     .join('\n')
 
-  return { context: transcript, prompt: prompt || transcript.slice(-400) }
+  return { context: transcript, prompt: spoken || lastUser || transcript.slice(-400) }
 }
 
 /**
@@ -211,6 +326,10 @@ export function useVoiceLiveConversation({
   const steerSeqRef = useRef(0)
   // The detail card of the last settled reply: chat text and silent reference, spoken only on request.
   const lastDetailsRef = useRef('')
+  // Results already announced to the voice: `consumePendingResponse` is the
+  // durable claim, this set is the frame-level guard so one message is never
+  // said twice by a re-render or a second poll landing mid-announce.
+  const announcedRef = useRef(new Set<string>())
 
   const latest = useRef({
     activeToolLabel,
@@ -457,12 +576,12 @@ export function useVoiceLiveConversation({
             latest.current.onFatalError?.()
           }
         },
-        onDelegation: (delegationId, context) => {
+        onDelegation: (delegationId, context, utterance) => {
           if (sessionRef.current !== session) {
             return
           }
 
-          const { context: voiceContext, prompt } = delegationPrompt(context)
+          const { context: voiceContext, prompt } = delegationPrompt(context, utterance)
 
           // A spoken stop command ends the conversation instead of becoming a turn.
           if (prompt && isVoiceStopCommand(prompt)) {
@@ -540,6 +659,10 @@ export function useVoiceLiveConversation({
         return
       }
 
+      // Whatever reply already sits at the bottom is history, not news: claim it
+      // so opening the voice chat never reads the existing transcript aloud.
+      // Only later turns are announced (see the announce effect below).
+      latest.current.consumePendingResponse()
       refreshStatus()
     } catch (error) {
       if (sessionRef.current === session) {
@@ -650,6 +773,62 @@ export function useVoiceLiveConversation({
 
     return () => window.clearInterval(timer)
   }, [activeDelegation, armWorkingTimers, busy, refreshStatus, setDelegation, status])
+
+  // A reply that landed while the voice chat is open but no delegation is
+  // waiting on it: an async subagent batch or background process finishing, or
+  // a text turn submitted from the keyboard. Its own poller, because the reply
+  // driver above only runs for a live delegation — without this the result
+  // reached text chat in silence.
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- turn-coordination refs (delegation id), not atom mirrors
+  useEffect(() => {
+    const session = sessionRef.current
+
+    if (!session || status === 'idle') {
+      return undefined
+    }
+
+    const announce = () => {
+      // Mid-delegation the turn's own settle path speaks (and the live model is
+      // already waiting on it): announcing here would say it twice.
+      if (sessionRef.current !== session || delegationRef.current) {
+        return
+      }
+
+      const response = latest.current.pendingResponse()
+
+      if (!response || response.pending) {
+        return
+      }
+
+      // Claimed already: a delegation settled this turn, or the conversation
+      // restarted on it. A message is never announced twice.
+      if (announcedRef.current.has(response.id)) {
+        latest.current.consumePendingResponse()
+
+        return
+      }
+
+      announcedRef.current.add(response.id)
+      latest.current.consumePendingResponse()
+
+      if (response.interrupted) {
+        return
+      }
+
+      const reply = parseVoiceReply(response.text)
+      const headline = spokenHeadline(response.text)
+
+      if (headline) {
+        lastDetailsRef.current = reply.details
+        session.announce(headline, reply.details || undefined)
+      }
+    }
+
+    const timer = window.setInterval(announce, ANNOUNCE_POLL_MS)
+    announce()
+
+    return () => window.clearInterval(timer)
+  }, [activeDelegation, status])
 
   const toggleMute = useCallback(() => {
     setMuted(value => {

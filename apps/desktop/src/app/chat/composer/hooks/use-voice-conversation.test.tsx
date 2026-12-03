@@ -241,7 +241,7 @@ describe('useVoiceConversation full-duplex barge-in', () => {
     const monitor = monitorCalls.at(-1)
 
     act(() => {
-      monitor?.onSpeech()
+      monitor?.onSpeech(false)
     })
 
     await act(async () => {

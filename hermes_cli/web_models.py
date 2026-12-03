@@ -277,9 +277,28 @@ class TTSSpeakRequest(BaseModel):
 
 class VoiceLiveSessionRequest(BaseModel):
     """POST /api/audio/voice-live/session: the renderer's WebRTC SDP offer plus optional prior
-    text turns (``{"type":"message","role":..,"content":[..]}``) to seed the live voice model."""
+    text turns (``{"type":"message","role":..,"content":[..]}``) to seed the live voice model.
+
+    ``session_id`` / ``session_key`` name the chat session the voice layer speaks for. They open
+    the session's voice lease (``gateway.active_voice``), which is what lets an async completion
+    that lands mid-conversation come back as a spoken headline instead of a markdown block. Both
+    are optional, and so is ``voice_active`` (the renderer's own declaration that its microphone
+    is open): a client that sends no id still opens the lease on its first live-voice turn, and a
+    client that sends neither behaves exactly as before.
+    """
     sdp: str
     history: Optional[list[dict[str, Any]]] = None
+    session_id: Optional[str] = None
+    session_key: Optional[str] = None
+    voice_active: Optional[bool] = None
+
+class VoiceLiveCloseRequest(BaseModel):
+    """POST /api/audio/voice-live/session/close: the chat session whose voice lease ends.
+
+    Idempotent, and safe to omit fields: closing a session that holds no lease is a no-op.
+    """
+    session_id: Optional[str] = None
+    session_key: Optional[str] = None
 
 class TTSLeaseRequest(BaseModel):
     """POST /api/audio/tts-lease: ``lease`` names the toggle/surface holding the lease
