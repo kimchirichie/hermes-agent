@@ -1,7 +1,7 @@
 """sophon-live reuses the GPT-Live client protocol against the local bridge, with its own base_url and no key."""
 import json
 
-from tools import voice_live as vl
+from speech.voice import live as vl
 
 
 def _cfg(monkeypatch, voice):

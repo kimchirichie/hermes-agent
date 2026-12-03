@@ -18,7 +18,7 @@ import pytest
 # hermes_bootstrap (it resolves the runtime dir), which the per-test home_io_guard forbids.
 from agent.chat_completion_helpers import cleanup_task_resources
 from tools import terminal_tool as tt
-from tools import terminal_tool_lifecycle as lifecycle
+from terminal_backends import lifecycle
 
 
 class _FakeCloudEnv:
@@ -212,7 +212,7 @@ class TestTurnFinalizerWiring:
         _cache(session_key, env, created_by="turn-1", users=("turn-1",))
         agent = SimpleNamespace(verbose_logging=False)
         with (
-            patch("tools.browser_session_cloud.is_headed_mode", return_value=False),
+            patch("browser.session_cloud.is_headed_mode", return_value=False),
             patch("agent.chat_completion_helpers._ra", return_value=_stub_run_agent()),
             patch("agent.chat_completion_helpers.is_persistent_env", return_value=False),
             patch("gateway.session_finite.finite_turn_required", return_value=True),
@@ -227,7 +227,7 @@ class TestTurnFinalizerWiring:
         _cache(session_key, env, created_by="turn-1", users=("turn-1",))
         agent = SimpleNamespace(verbose_logging=False)
         with (
-            patch("tools.browser_session_cloud.is_headed_mode", return_value=False),
+            patch("browser.session_cloud.is_headed_mode", return_value=False),
             patch("agent.chat_completion_helpers._ra", return_value=_stub_run_agent()),
             patch("agent.chat_completion_helpers.is_persistent_env", return_value=False),
             patch("gateway.session_finite.finite_turn_required", return_value=False),
@@ -274,6 +274,6 @@ class TestUserTracking:
 
 class TestVercelDeclaresIt:
     def test_the_vercel_backend_opts_in(self):
-        from tools.environments.vercel_sandbox import VercelSandboxEnvironment
+        from terminal_backends.vercel_sandbox import VercelSandboxEnvironment
 
         assert VercelSandboxEnvironment._release_when_run_finishes is True

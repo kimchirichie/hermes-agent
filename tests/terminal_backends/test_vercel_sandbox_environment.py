@@ -1076,12 +1076,12 @@ class TestSetupScript:
         token = tmp_path / "gh-token.env"
         token.write_text(f"GH_TOKEN={secret}\n")
         monkeypatch.setattr(
-            "tools.credential_files.get_credential_file_mounts",
+            "terminal_backends.credential_files.get_credential_file_mounts",
             lambda: [{"host_path": str(token),
                       "container_path": "/root/.hermes/credentials/gh-token.env"}],
         )
-        monkeypatch.setattr("tools.credential_files.iter_skills_files", lambda **kwargs: [])
-        monkeypatch.setattr("tools.credential_files.iter_cache_files", lambda **kwargs: [])
+        monkeypatch.setattr("terminal_backends.credential_files.iter_skills_files", lambda **kwargs: [])
+        monkeypatch.setattr("terminal_backends.credential_files.iter_cache_files", lambda **kwargs: [])
         script = self._write_script(
             tmp_path, '#!/usr/bin/env bash\nsource "$HOME/.hermes/credentials/gh-token.env"\ngit clone repo\n')
         remote = vercel_module._SETUP_SCRIPT_REMOTE
@@ -1263,7 +1263,7 @@ class TestToolDefaultCwd:
     def test_create_environment_through_the_terminal_tool_path(self, vercel_module, vercel_sdk, monkeypatch):
         """The exact path the terminal tool takes: resolve the config cwd, then build the backend."""
         from tools import terminal_tool
-        from tools.terminal_tool_backends import _create_environment
+        from terminal_backends.backends import _create_environment
 
         monkeypatch.delenv("TERMINAL_CWD", raising=False)
         cwd, host_cwd = terminal_tool._resolve_config_cwd("vercel_sandbox", False)
@@ -1398,12 +1398,12 @@ class TestSnapshotExpirationConfig:
     def test_durations_parse_to_timedeltas(self, vercel_module, raw, expected_days):
         from datetime import timedelta
 
-        from tools.terminal_tool_config import parse_snapshot_expiration
+        from terminal_backends.config import parse_snapshot_expiration
 
         assert parse_snapshot_expiration(raw) == timedelta(days=expected_days)
 
     def test_empty_and_none_mean_platform_default(self):
-        from tools.terminal_tool_config import parse_snapshot_expiration
+        from terminal_backends.config import parse_snapshot_expiration
 
         assert parse_snapshot_expiration("") is None
         assert parse_snapshot_expiration(None) is None
@@ -1426,11 +1426,11 @@ class TestSnapshotExpirationConfig:
         assert not [i for i in issues if "vercel_snapshot_expiration" in i.message]
 
     def test_env_builder_rejects_a_bad_value_with_its_name(self, monkeypatch):
-        from tools.terminal_tool_config import parse_snapshot_expiration
-        from tools.terminal_tool_config import _parse_env_var
+        from terminal_backends.config import parse_snapshot_expiration
+        from terminal_backends.config import _parse_env_var
 
         raw = {"TERMINAL_VERCEL_SNAPSHOT_EXPIRATION": "1h"}
-        monkeypatch.setattr("tools.terminal_tool_config._tenv", lambda name, default="": raw.get(name, default))
+        monkeypatch.setattr("terminal_backends.config._tenv", lambda name, default="": raw.get(name, default))
 
         with pytest.raises(ValueError, match="TERMINAL_VERCEL_SNAPSHOT_EXPIRATION"):
             _parse_env_var("TERMINAL_VERCEL_SNAPSHOT_EXPIRATION", "1d", parse_snapshot_expiration,
@@ -1522,12 +1522,12 @@ class TestExecutionTimeLimitConfig:
     def test_durations_parse_to_timedeltas(self, vercel_module, raw, expected):
         from datetime import timedelta
 
-        from tools.terminal_tool_config import parse_execution_time_limit
+        from terminal_backends.config import parse_execution_time_limit
 
         assert parse_execution_time_limit(raw) == timedelta(minutes=expected)
 
     def test_empty_and_none_mean_platform_default(self):
-        from tools.terminal_tool_config import parse_execution_time_limit
+        from terminal_backends.config import parse_execution_time_limit
 
         assert parse_execution_time_limit("") is None
         assert parse_execution_time_limit(None) is None
@@ -1552,7 +1552,7 @@ class TestExecutionTimeLimitConfig:
         from datetime import timedelta
 
         from hermes_cli.config_defaults import DEFAULT_CONFIG
-        from tools.terminal_tool_config import parse_execution_time_limit
+        from terminal_backends.config import parse_execution_time_limit
 
         assert parse_execution_time_limit(
             DEFAULT_CONFIG["terminal"]["vercel_execution_time_limit"]) == timedelta(minutes=45)

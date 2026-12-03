@@ -83,7 +83,7 @@ def _validate_vercel_durations(config: dict[str, Any], issues: list[ConfigIssue]
     terminal_cfg = config.get("terminal")
     if not isinstance(terminal_cfg, dict):
         return
-    from tools import terminal_tool_config
+    from terminal_backends import config as terminal_tool_config
     for key, (parser_name, hint) in _VERCEL_DURATION_KEYS.items():
         if key not in terminal_cfg:
             continue
