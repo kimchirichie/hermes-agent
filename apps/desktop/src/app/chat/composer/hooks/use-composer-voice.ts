@@ -262,7 +262,11 @@ export function useComposerVoice({
     onStopWord: () => setVoiceConversationActive(false),
     onSubmit: submitLiveDelegation,
     pendingResponse: pendingTurnResponse,
-    seedHistory: seedLiveHistory
+    seedHistory: seedLiveHistory,
+    // Opens the chat's voice lease at session create and closes it on hang-up,
+    // so a background completion mid-call is spoken and a hung-up chat reverts
+    // to MODE=text at once instead of after the 900 s TTL.
+    sessionId
   })
 
   const conversation = liveEngineActive ? liveConversation : chainedConversation

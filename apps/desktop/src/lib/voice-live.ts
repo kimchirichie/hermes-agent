@@ -58,6 +58,15 @@ export interface LiveTranscriptFragment {
   endMs: number
 }
 
+/** The chat session this voice layer speaks for. Naming it on the create call
+ *  opens the session's voice lease immediately (`gateway.active_voice`), so a
+ *  completion that lands before the first delegation is already spoken; the
+ *  close call ends it at teardown instead of leaving it to the 900 s TTL. */
+export interface VoiceLiveChatSession {
+  sessionId?: null | string
+  sessionKey?: null | string
+}
+
 export interface VoiceLiveHandlers {
   /** GPT-Live asked the backend (Hermes) for help. `context` is the recent
    *  transcript window, newest last — the delegation itself carries no text.
@@ -225,7 +234,10 @@ export class VoiceLiveSession {
    *  A Bot chat runs its GPT-Live session on the Bot's own profile, so the
    *  voice configured there is the voice that answers. */
   private readonly owner: null | OwnerScope
+  private readonly chatSession: null | VoiceLiveChatSession
   private readonly handlers: VoiceLiveHandlers
+  /** The create call named the chat session, so the gateway holds a lease to release. */
+  private leaseOpened = false
   private peer: null | RTCPeerConnection = null
   private events: null | RTCDataChannel = null
   private microphone: null | MediaStream = null
@@ -246,9 +258,10 @@ export class VoiceLiveSession {
    *  created: the next delegation's utterance window starts after it. */
   private delegatedThroughMs = -1
 
-  constructor(handlers: VoiceLiveHandlers, owner: null | OwnerScope = null) {
+  constructor(handlers: VoiceLiveHandlers, owner: null | OwnerScope = null, chatSession: null | VoiceLiveChatSession = null) {
     this.handlers = handlers
     this.owner = owner
+    this.chatSession = chatSession
     this.audio = new Audio()
     this.audio.autoplay = true
   }
@@ -341,6 +354,9 @@ export class VoiceLiveSession {
       throw new Error('Missing local SDP offer')
     }
 
+    const sessionId = this.chatSession?.sessionId?.trim()
+    const sessionKey = this.chatSession?.sessionKey?.trim()
+
     const response = await hermesApi<{
       ok: boolean
       session?: { id: string }
@@ -349,10 +365,20 @@ export class VoiceLiveSession {
       ...ownerScoped(this.owner ?? undefined),
       // `voice_active` is optional metadata for the gateway (a live voice
       // connection is open for this session, so background results may be
-      // shaped for speaking). The request model ignores unknown fields, so an
-      // older gateway is unaffected; `prompt.submit` refuses unknown params, so
-      // this is the one place Desktop can declare it without a contract change.
-      body: { history, sdp, voice_active: true },
+      // shaped for speaking). `session_id` / `session_key` name the chat
+      // session so the gateway opens its voice lease HERE, at session create:
+      // a completion that lands before the first delegation is spoken too,
+      // not left MODE=text until `prompt.submit` happens to touch the lease.
+      // The request model ignores unknown fields, so an older gateway is
+      // unaffected; `prompt.submit` refuses unknown params, so this is the one
+      // place Desktop can declare it without a contract change.
+      body: {
+        history,
+        sdp,
+        ...(sessionId ? { session_id: sessionId } : {}),
+        ...(sessionKey ? { session_key: sessionKey } : {}),
+        voice_active: true
+      },
       method: 'POST',
       path: '/api/audio/voice-live/session',
       timeoutMs: 45_000
@@ -362,7 +388,14 @@ export class VoiceLiveSession {
       throw new Error('GPT-Live session creation failed')
     }
 
+    this.leaseOpened = Boolean(sessionId || sessionKey)
     this.sessionId = response.session?.id ?? null
+
+    // Torn down while the create was in flight: nothing will call close() again.
+    if (this.finalized) {
+      this.releaseLease()
+    }
+
     await connection.setRemoteDescription({ sdp: response.transport.sdp, type: 'answer' })
   }
 
@@ -587,6 +620,9 @@ export class VoiceLiveSession {
       return
     }
 
+    // The user hung up: the lease ends now, not when the vendor confirms.
+    this.releaseLease()
+
     if (!this.send({ type: 'session.close' })) {
       this.finish('close_requested', null)
 
@@ -596,12 +632,53 @@ export class VoiceLiveSession {
     this.closeTimer = window.setTimeout(() => this.finish('close_requested', null), CLOSE_TIMEOUT_MS)
   }
 
+  /**
+   * End the chat session's voice lease now, instead of leaving it to the 900 s
+   * TTL. Best-effort and fail-open: a teardown during window unload (or with no
+   * session named) must never delay or throw out of `finish()`.
+   */
+  private releaseLease(): void {
+    if (!this.leaseOpened) {
+      return
+    }
+
+    this.leaseOpened = false
+    const sessionId = this.chatSession?.sessionId?.trim()
+    const sessionKey = this.chatSession?.sessionKey?.trim()
+
+    if (!sessionId && !sessionKey) {
+      return
+    }
+
+    try {
+      const request = hermesApi<{ closed: number; ok: boolean }>({
+        ...ownerScoped(this.owner ?? undefined),
+        body: {
+          ...(sessionId ? { session_id: sessionId } : {}),
+          ...(sessionKey ? { session_key: sessionKey } : {})
+        },
+        method: 'POST',
+        path: '/api/audio/voice-live/session/close',
+        // Idempotent and in-memory on the gateway: a short budget is enough,
+        // and a failed call only means the lease lives out its TTL.
+        timeoutMs: 5_000
+      })
+
+      void Promise.resolve(request).catch(() => undefined)
+    } catch {
+      // Never throw on unload: the TTL is the safety net.
+    }
+  }
+
   private finish(reason: string, usageSeconds: null | number): void {
     if (this.finalized) {
       return
     }
 
     this.finalized = true
+
+    // The chat session's turns revert to MODE=text the moment the mic closes.
+    this.releaseLease()
 
     if (this.closeTimer) {
       window.clearTimeout(this.closeTimer)
