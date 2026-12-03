@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field, fields
@@ -1567,6 +1568,15 @@ _PHASE_PARAMS: dict[Any, tuple] = {}
 _LATCHED_VERDICT_FIELDS = {"handle_api_error": frozenset({"_provider_overflow_recovery_pending"})}
 
 
+def _kanban_pause_after_response(agent, s: _LoopState) -> bool:
+    """A kanban worker under a published restart phase pauses here: the model request in flight
+    returned and its tool calls have not run (``agent/kanban_restart_pause.py``)."""
+    if not os.environ.get("HERMES_KANBAN_TASK"):
+        return False
+    from agent.kanban_restart_pause import pause_after_response
+    return pause_after_response(agent, s)
+
+
 def _run_phase(fn, agent, state: _LoopState, **extra):
     """Call phase helper ``fn`` with the loop locals it names, copy its verdict fields back.
 
@@ -1799,6 +1809,8 @@ def _run_conversation_turn(
                 return _ri.result
             if _ri.action == "continue":
                 continue
+            if s.assistant_message.tool_calls and _kanban_pause_after_response(agent, s):
+                break
             _v = _run_phase(
                 run_tool_round if s.assistant_message.tool_calls else finish_text_response, agent, s
             )

@@ -1071,6 +1071,7 @@ def _prepare_runtime_status_update(
     retrying_since: Any = _UNSET, served_profiles: Any = _UNSET, session_store: Any = _UNSET,
     parked_profiles: Any = _UNSET, multiplex_standalone_reason: Any = _UNSET,
     platform_metrics: Any = _UNSET,
+    restart_phase: Any = _UNSET, restart_deadline_at: Any = _UNSET,
     ingress_url: Any = _UNSET, listener_base: Any = _UNSET, clear_profile_platforms: bool = False,
     drop_profile_platforms: Optional[str] = None, keep_platforms: Iterable[str] = (),
     load_existing: bool = True, reload_existing: bool = False,
@@ -1104,6 +1105,7 @@ def _prepare_runtime_status_update(
         _apply_set_fields(payload, (
             ("gateway_state", gateway_state, None), ("exit_reason", exit_reason, None),
             ("restart_requested", restart_requested, bool),
+            ("restart_phase", restart_phase, None), ("restart_deadline_at", restart_deadline_at, None),
             ("active_agents", active_agents, parse_active_agents),
             ("active_work", active_work, lambda v: list(v) if v else None),
             ("served_profiles", served_profiles, lambda v: list(v or [])),
@@ -1112,6 +1114,9 @@ def _prepare_runtime_status_update(
             ("multiplex_standalone_reason", multiplex_standalone_reason, lambda v: str(v) if v else None),
             ("session_store", session_store, _coerce_session_store),
         ))
+        for key in ("restart_phase", "restart_deadline_at"):  # None clears (boot, failed request)
+            if key in payload and payload[key] is None:
+                del payload[key]
         if platform is not _UNSET:
             platform_payload = copy.deepcopy(payload["platforms"].get(platform, {}))
             if not isinstance(platform_payload, dict):

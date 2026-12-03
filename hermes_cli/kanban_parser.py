@@ -258,6 +258,13 @@ _SPECS = [
                   "--provider <name>). Cleared together with the model."),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
     _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
+    _cmd("boot-recovery", [
+        _arg("--board", dest="boot_board", default="all", metavar="SLUG", help="Board slug, or 'all' (default)"),
+        _arg("--dry-run", action="store_true", help="Print what would change; write nothing"),
+        _arg("--lookback-hours", type=float, default=6.0, help="How far back a restart casualty can be (default 6)"),
+        _arg("--no-card", action="store_true", help="Do not file the priority-1 card when something did not recover"),
+        _json_flag(help="Emit the full result as JSON"),
+    ], help="After a gateway restart: resume interrupted cards, report sessions and cron casualties"),
     _cmd("reassign", [
         _TASK_ID,
         _arg("profile", help="New profile name (or 'none' to unassign)"),

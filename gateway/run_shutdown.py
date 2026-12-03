@@ -203,6 +203,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         api_live: int = 0
 
         def elapsed(self) -> float:
+            # ``started_at`` is set by ``_stop_begin_teardown``, after the kanban park phase logs.
             return 0.0 if self.started_at is None else time.monotonic() - self.started_at
 
     # Active-work accounting
@@ -1738,9 +1739,11 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         """
         def _park() -> list:
             from hermes_cli.kanban_shutdown_park import park_owned_runs_best_effort
-            return park_owned_runs_best_effort(
-                "gateway restart" if self._restart_requested else "gateway shutdown"
-            )
+            reason = "gateway restart" if self._restart_requested else "gateway shutdown"
+            if getattr(self, "_restart_phased", False):
+                from gateway.restart_phases import FORCE_HANDOFF
+                return park_owned_runs_best_effort(reason, handoff=FORCE_HANDOFF)
+            return park_owned_runs_best_effort(reason)
 
         def _run() -> None:
             parked = _park()

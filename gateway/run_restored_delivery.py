@@ -32,6 +32,7 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None) 
             from gateway import restart_loop_guard as guard
             max_restarts, window, max_gap = runner._restart_loop_guard_config()
             if guard.check_and_record(max_restarts, window, max_gap_seconds=max_gap):
+                runner._restart_loop_guard_tripped = True
                 return None
         except Exception as exc:
             logger.debug("Restart-loop guard check skipped: %s", exc, exc_info=True)

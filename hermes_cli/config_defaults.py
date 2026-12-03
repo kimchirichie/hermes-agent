@@ -110,6 +110,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # pass with work still running, a WARNING names every unit and the wait continues. Only a
         # forced restart (`pause-for-update` with force) or SIGTERM stops live work.
         "restart_after_turn_timeout": 1800,
+        # Phased graceful restart (default off: the restart waits as before). On: the kanban board
+        # stops first (no spawns, workers pause after the model request in flight), chat sessions
+        # wind down after, and ONE monotonic deadline ``restart_hard_deadline`` from the request is
+        # the absolute maximum: the stop starts ``restart_stop_reserve`` seconds early so the
+        # gateway is gone by then. ``restart_board_budget`` and ``restart_sessions_budget`` are
+        # sub-budgets of the same deadline, never additions to it.
+        "restart_phased": False,
+        "restart_hard_deadline": 600,
+        "restart_stop_reserve": 45,
+        "restart_board_budget": 360,
+        "restart_sessions_budget": 120,
         # Soft stop for chat turns while an in-band restart is pending: a gateway turn that sees
         # ``restart_requested`` in gateway_state.json finishes the tool call it is in and stops
         # before its next iteration instead of holding "restart when idle" open for a long tool

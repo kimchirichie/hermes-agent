@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -68,10 +68,32 @@ def restart_pending() -> bool:
         return False
 
 
+def restart_phase() -> Optional[str]:
+    """The published phase of a pending phased restart (``board``/``sessions``/``force``), else None.
+
+    None for a gateway with ``agent.restart_phased`` off: it never publishes the key.
+    """
+    try:
+        from gateway.status import read_host_gateway_status
+
+        record = read_host_gateway_status()
+        phase = record.get("restart_phase") if isinstance(record, dict) else None
+        return phase if isinstance(phase, str) and phase else None
+    except Exception:
+        logger.debug("restart-phase check failed", exc_info=True)
+        return None
+
+
 def soft_stop_requested(agent: Any) -> bool:
-    """True when THIS turn must stop at the next step boundary for a pending restart."""
-    return (bool(getattr(agent, "_restart_soft_stop_eligible", False))
-            and enabled() and restart_pending())
+    """True when THIS turn must stop at the next step boundary for a pending restart.
+
+    Under a phased restart chat turns keep working through the ``board`` phase and stop only once
+    the board is quiet (``sessions``) or the deadline force begins.
+    """
+    if not (bool(getattr(agent, "_restart_soft_stop_eligible", False)) and enabled() and restart_pending()):
+        return False
+    phase = restart_phase()
+    return phase is None or phase in ("sessions", "force")
 
 
 def is_soft_stop_result(result: Any) -> bool:

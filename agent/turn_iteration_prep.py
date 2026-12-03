@@ -10,6 +10,7 @@ imports ``agent.conversation_loop`` at module level (cycle)."""
 from __future__ import annotations
 
 import logging
+import os
 import random
 import sys
 from contextlib import suppress
@@ -404,6 +405,15 @@ def begin_iteration(
                 "the turn resumes after the restart."
             )
         return _verdict("break")
+
+    # A kanban worker under a published restart phase pauses its card here, before the next provider call.
+    if os.environ.get("HERMES_KANBAN_TASK") and api_call_count > 0:
+        from agent.kanban_restart_pause import EXIT_REASON as _PAUSE_REASON, pause_requested, pause_run
+        if pause_requested(agent):
+            pause_run(messages)
+            interrupted = True
+            _turn_exit_reason = _PAUSE_REASON
+            return _verdict("break")
 
     # Aggregate input budget for detached auxiliary forks bounds the whole review, not
     # each request; checked between iterations so the crossing request's writes landed.

@@ -956,6 +956,7 @@ class GatewayStartupMixin:
                 write_runtime_status,
                 gateway_state="starting",
                 exit_reason=None,
+                restart_requested=False, restart_phase=None, restart_deadline_at=None,
                 clear_profile_platforms=True,
                 reload_existing=True,
                 wait_timeout=2.0,
@@ -1749,6 +1750,11 @@ class GatewayStartupMixin:
         # line next to "Gateway running with N platform(s)".
         self._update_runtime_status(self._serving_state())
         await self._start_finish_wiring(connected_count)
+        if getattr(self, "_restart_phased", False):
+            # Recovery first, dispatch second: the sweep returns parked cards to ready before the
+            # dispatcher can pick them, and never holds boot longer than its own bounded work.
+            from gateway.restart_resume import run_phased_boot_recovery
+            await run_phased_boot_recovery(self)
         self._start_spawn_background_watchers()
         from hermes_cli.observability.shared_metrics_startup import record_process_ready
         record_process_ready("gateway_boot", background=True)

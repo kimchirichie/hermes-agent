@@ -632,6 +632,11 @@ def _cmd_reclaim(args: argparse.Namespace) -> int:
                       f"Reclaimed {args.task_id}")
 
 
+def _cmd_boot_recovery(args: argparse.Namespace) -> int:
+    from hermes_cli.boot_recovery import cli
+    return cli(args)
+
+
 def _cmd_reassign(args: argparse.Namespace) -> int:
     profile = _none_profile(args.profile)
     reclaim = bool(getattr(args, "reclaim", False))
@@ -1485,7 +1490,7 @@ _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
     "assign": _cmd_assign, "set-model": _cmd_set_model,
-    "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
+    "reclaim": _cmd_reclaim, "reassign": _cmd_reassign, "boot-recovery": _cmd_boot_recovery,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
     "claim-check": _cmd_claim_check,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,

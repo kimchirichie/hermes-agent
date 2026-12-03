@@ -3186,6 +3186,9 @@ class GatewayRunner(
     _draining: bool = False
     _external_drain_active: bool = False
     _restart_requested: bool = False
+    _restart_phased: bool = False
+    _restart_deadline_at: Optional[float] = None  # monotonic; set once per request by restart_phases
+    _restart_phase_settings: Any = None
     _restart_task_started: bool = False
     _restart_detached: bool = False
     _restart_via_service: bool = False
@@ -3483,10 +3486,18 @@ class GatewayRunner(
         # ``active_work`` names each unit only while draining — that is when an observer (``hermes
         # update``) needs to know WHAT holds the gateway open; a per-turn write would be wasted I/O.
         active_work = self._describe_active_work() if gateway_state == "draining" else None
+        phase_fields = {}
+        if self._restart_phased:
+            import time as _time
+            deadline = self._restart_deadline_at
+            phase_fields = {
+                "restart_phase": getattr(self, "_restart_phase", None),
+                "restart_deadline_at": None if deadline is None else round(_time.time() + deadline - _time.monotonic(), 1),
+            }
         _write_runtime_status_quiet(
             gateway_state=gateway_state, exit_reason=exit_reason,
             restart_requested=self._restart_requested, active_agents=self._active_work_count(),
-            active_work=active_work)
+            active_work=active_work, **phase_fields)
 
     def _running_agent_ids(self) -> set:
         """``id()`` of every agent mid-turn — identity-keyed so the lookup is O(1) and independent of

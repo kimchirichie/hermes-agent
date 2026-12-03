@@ -95,6 +95,7 @@ def _owned_by_this_process(conn, row: Any, me: int) -> bool:
 def park_run(
     conn, task_id: str, *, claim_lock: Any, pid: Optional[int], run_id: Optional[int], reason: str,
     expected_run_id: Optional[int] = None, error_text: Optional[str] = None,
+    extra_payload: Optional[dict] = None,
 ) -> Optional[dict]:
     """Return one running card to its retry lane, run ``interrupted``, retry budget untouched.
 
@@ -104,6 +105,7 @@ def park_run(
     kb = _kb()
     retry_status = kb._retry_status_for_run(conn, task_id, run_id)
     payload = {"pid": pid, "reason": reason, "retry_status": retry_status, "parked_before_shutdown": True}
+    payload.update(extra_payload or {})
     error_text = error_text or (
         f"interrupted by {reason}: the gateway stopped while this run was in flight "
         "— parked before the worker was signalled, retry budget untouched"
@@ -127,7 +129,17 @@ def park_run(
     return {"task_id": task_id, "run_id": ended, "pid": pid, "retry_status": retry_status}
 
 
-def _park_board(conn, slug: str, me: int, reason: str) -> list[dict]:
+def _write_handoff(conn, task_id: str, handoff: str) -> bool:
+    """The code-built handoff comment, written BEFORE the park and any signal. False on failure."""
+    try:
+        _kb().add_comment(conn, task_id, author="gateway", body=f"[handoff] {handoff}")
+        return True
+    except Exception as exc:
+        logger.warning("kanban park: handoff comment for %s failed (%s); parking anyway", task_id, exc)
+        return False
+
+
+def _park_board(conn, slug: str, me: int, reason: str, handoff: Optional[str] = None) -> list[dict]:
     kb = _kb()
     rows = conn.execute(
         "SELECT id, claim_lock, worker_pid, current_run_id FROM tasks "
@@ -137,17 +149,60 @@ def _park_board(conn, slug: str, me: int, reason: str) -> list[dict]:
     for row in rows:
         if not _owned_by_this_process(conn, row, me):
             continue
+        extra = None
+        if handoff is not None and not _write_handoff(conn, row["id"], handoff):
+            extra = {"handoff_missing": True}
         done = park_run(
             conn, row["id"], claim_lock=row["claim_lock"], pid=int(kb._row_get(row, "worker_pid")),
-            run_id=kb._row_get(row, "current_run_id"), reason=reason,
+            run_id=kb._row_get(row, "current_run_id"), reason=reason, extra_payload=extra,
         )
         if done is not None:
             parked.append({"board": slug, **done})
     return parked
 
 
+def count_owned_runs(owner_pid: Optional[int] = None, boards: Optional[list[str]] = None) -> int:
+    """Running kanban runs this process owns, across live boards (what the board phase waits on)."""
+    from hermes_cli import kanban_db_connect as kbc
+
+    me = int(owner_pid or os.getpid())
+    total = 0
+    for slug in boards or _board_slugs():
+        conn = None
+        try:
+            conn = kbc.connect(board=slug)
+            rows = conn.execute(
+                "SELECT id, worker_pid, current_run_id FROM tasks WHERE status = 'running' AND worker_pid IS NOT NULL"
+            ).fetchall()
+            total += sum(1 for row in rows if _owned_by_this_process(conn, row, me))
+        except Exception as exc:
+            logger.warning("kanban park: board %s not counted (%s)", slug, exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return total
+
+
+def signal_parked(parked: list[dict]) -> None:
+    """SIGTERM the workers of runs that were just parked (the handoff and the park are already written)."""
+    import signal
+
+    for item in parked:
+        pid = item.get("pid")
+        if not pid:
+            continue
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, ValueError):
+            pass
+
+
 def park_owned_runs(
     reason: str, *, owner_pid: Optional[int] = None, boards: Optional[list[str]] = None,
+    handoff: Optional[str] = None,
 ) -> list[dict]:
     """Park every in-flight kanban run this process is about to kill.
 
@@ -163,7 +218,7 @@ def park_owned_runs(
         conn = None
         try:
             conn = kbc.connect(board=slug)
-            parked.extend(_park_board(conn, slug, me, reason))
+            parked.extend(_park_board(conn, slug, me, reason, handoff))
         except Exception as exc:
             logger.warning("kanban park: board %s skipped (%s)", slug, exc)
         finally:
@@ -175,10 +230,10 @@ def park_owned_runs(
     return parked
 
 
-def park_owned_runs_best_effort(reason: str) -> list[dict]:
+def park_owned_runs_best_effort(reason: str, handoff: Optional[str] = None) -> list[dict]:
     """``park_owned_runs`` behind a blanket guard for the shutdown path."""
     try:
-        return park_owned_runs(reason)
+        return park_owned_runs(reason, handoff=handoff)
     except Exception as exc:
         logger.warning("kanban park: skipped (%s)", exc)
         return []
