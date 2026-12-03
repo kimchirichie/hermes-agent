@@ -10,7 +10,7 @@ import threading
 
 import aiohttp
 
-from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, Model
+from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, Model, unstamped
 from tests.waiting import async_wait_until
 
 
@@ -112,7 +112,7 @@ def test_api_crash_queue_and_identified_result_retry(tmp_path):
                 pids.append(proc.pid); epochs.append(desc['authority_epoch'])
                 asyncio.run(restarted())
                 proc.kill(); proc.wait(timeout=10)
-        texts = [next((m.get('content', '') for m in reversed(req['messages']) if m['role'] == 'user'), '') for req in peer.requests]
+        texts = [unstamped(next((m.get('content', '') for m in reversed(req['messages']) if m['role'] == 'user'), '')) for req in peer.requests]
         assert sum('SAFE_QUEUE' in str(t) for t in texts) == 1, texts
         assert sum('RESULT_ONCE' in str(t) for t in texts) == 1, texts
         assert texts.count('BLOCK_STARTED') == 1 and not any('NEVER_REPLAY' in str(t) for t in texts), texts

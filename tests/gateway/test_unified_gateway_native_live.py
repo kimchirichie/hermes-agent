@@ -38,6 +38,11 @@ _CHILD_ENV_KEYS = ('PATH', 'LANG', 'TZ', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 
                    'PROCESSOR_ARCHITECTURE')
 
 
+
+def unstamped(text):
+    """The user message without the app-set [MODE=...] first line every turn's model input carries."""
+    return re.sub(r'\A\[MODE=(?:voice|text)\]\n\n', '', text) if isinstance(text, str) else text
+
 class Model(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -46,7 +51,7 @@ class Model(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         text = ''
         if body.get('messages'):
-            text = next((m.get('content', '') for m in reversed(body['messages']) if m['role'] == 'user'), '')
+            text = unstamped(next((m.get('content', '') for m in reversed(body['messages']) if m['role'] == 'user'), ''))
             first = str(body['messages'][0].get('content', ''))
             self.server.requests.append({'model': body.get('model'), 'text': text,
                                          'auth': self.headers.get('Authorization'),
