@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import sqlite3
@@ -18,6 +19,11 @@ from tests.waiting import async_wait_until
 from tests.fixtures.child_env import hermes_child_env
 
 
+def unstamped(text):
+    """A user message without the app-set [MODE=...] first line every turn's model input carries."""
+    return re.sub(r'\A\[MODE=(?:voice|text)\]\n\n', '', text) if isinstance(text, str) else text
+
+
 class Model(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -26,7 +32,7 @@ class Model(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         if body.get('messages'):
             self.server.requests.append(body)
-        text = next((m.get('content', '') for m in reversed(body.get('messages', [])) if m['role'] == 'user'), '')
+        text = unstamped(next((m.get('content', '') for m in reversed(body.get('messages', [])) if m['role'] == 'user'), ''))
         if text == 'BLOCK_STARTED':
             self.server.blocked.set()
             self.server.release.wait(60)
@@ -199,7 +205,7 @@ def probe(tmp_path):
         with daemon(root, home, env, barrier=False) as (proc, desc):
             pids.append(proc.pid); epochs.append(desc['authority_epoch'])
             asyncio.run(second(desc))
-        texts = [next((m.get('content') for m in reversed(r['messages']) if m['role'] == 'user'), '') for r in peer.requests]
+        texts = [unstamped(next((m.get('content') for m in reversed(r['messages']) if m['role'] == 'user'), '')) for r in peer.requests]
         assert texts.count('BLOCK_STARTED') == 1 and texts.count('RECOVER_QUEUED') == 1, texts
         assert not any(t in texts for t in ('NEVER_REPLAY', 'TAMPERED_QUEUE', 'MISSING_QUEUE', 'CORRUPT_QUEUE')), texts
         recovered = next(r for r in peer.requests if any(m.get('content') == 'RECOVER_QUEUED' for m in r['messages']))

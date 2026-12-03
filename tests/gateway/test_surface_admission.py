@@ -4,6 +4,7 @@ from contextlib import closing
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -269,6 +270,7 @@ def test_managed_worker_turn_carries_the_committed_surface_to_the_model(tmp_path
     for request in model.requests:
         content = next(m['content'] for m in reversed(request['messages']) if m['role'] == 'user')
         text = content if isinstance(content, str) else ''.join(p.get('text', '') for p in content)
+        text = re.sub(r'\A\[MODE=(?:voice|text)\]\n\n', '', text)
         name = next((n for n in ('voice', 'spoken', 'plain') if n.upper() + '_TURN' in text), None)
         if name:
             turns[name] = (request['model'], text)
