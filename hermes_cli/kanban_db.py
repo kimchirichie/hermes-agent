@@ -109,7 +109,8 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
 VALID_INITIAL_STATUSES = {"running", "blocked"}
 
 # Typed block reasons (routing in ``_route_block``); ``None`` = legacy un-typed.
-VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
+# ``decision`` = waiting on a human choice (sticky like ``needs_input``; the blocker assigns the card to rick).
+VALID_BLOCK_KINDS = {"dependency", "needs_input", "decision", "capability", "transient"}
 
 # Same-reason block -> unblock -> re-block cycles before routing to ``triage``.
 # Counts unblock recurrences, NOT dispatcher failures (``DEFAULT_FAILURE_LIMIT``).
@@ -3180,6 +3181,10 @@ def block_task(
     audit event is appended, while status, failure evidence and the terminal
     runs stay exactly as the breaker left them. A typed block, a card with a
     live run, or a kind-less call on a blocked card are still refused.
+
+    ``kind='decision'`` (waiting on Rick's choice) is sticky like
+    ``needs_input`` and also assigns the card to ``rick``. Kind and reason
+    stay optional: ``kind=None`` blocks exactly as before.
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
@@ -3210,6 +3215,7 @@ def block_task(
             _append_event(conn, task_id, "blocked", {
                 "kind": kind, "reason": reason, "classified_in_place": True,
             })
+            _route_decision_to_rick(conn, task_id, kind)
             return True
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
         requested_kind = kind
@@ -3248,8 +3254,27 @@ def block_task(
             conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
         )
         _append_event(conn, task_id, event_kind, payload, run_id=run_id)
+        moved = new_status in ("blocked", "triage") and _route_decision_to_rick(conn, task_id, kind)
         blocked_task = get_task(conn, task_id)
+    if moved:
+        notify_task_updated(conn, task_id, ("assignee",))
     _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
+    return True
+
+
+def _route_decision_to_rick(conn: sqlite3.Connection, task_id: str, kind: Optional[str]) -> bool:
+    """A ``decision`` block waits on Rick's choice, so the card moves to his list.
+
+    Returns True when the assignee changed (caller notifies after commit). After Rick
+    unblocks, the card stays assigned to rick: he reassigns it to a worker profile.
+    """
+    if kind != "decision":
+        return False
+    prev = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if prev is None or prev["assignee"] == "rick":
+        return False
+    conn.execute("UPDATE tasks SET assignee = 'rick' WHERE id = ?", (task_id,))
+    _append_event(conn, task_id, "assigned", {"assignee": "rick", "from": prev["assignee"], "via": "decision_block"})
     return True
 
 

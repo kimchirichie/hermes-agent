@@ -292,7 +292,7 @@ KANBAN_GUIDANCE = (
     "reclaim re-queues the task as `ready` without penalty (no failure counter tick), but you lose your current run's "
     "progress.\n"
     "4. **Block on genuine ambiguity.** If you need a human decision you cannot infer (missing credentials, UX choice, "
-    "paywalled source, peer output you need first), call `kanban_block(reason=\"...\")` and stop. Don't guess. The "
+    "paywalled source, peer output you need first), call `kanban_block(reason=\"...\")` and stop. Don't guess. Blocked on Rick's choice: pass `kind='decision'` and assign the card to rick; blocked on something mumu can supply: assign it to mumu; no kind is fine. The "
     "user will unblock with context and the dispatcher will respawn you.\n"
     "5. **Finish with the review model encoded by the task graph.** Always include the structured handoff (`summary`, "
     "`metadata`) on the lifecycle transition itself; never put secrets, tokens, or raw PII in these durable fields. If "

@@ -1055,7 +1055,7 @@ def _cmd_block(args: argparse.Namespace) -> int:
                 return f"Blocked {tid} as needs_input (no open parent to wait on){suffix}"
             if where == "triage":
                 # Only a typed owner-input block carries a question for a human.
-                verdict = ("needs a human decision" if (landed.block_kind if landed else kind) == "needs_input"
+                verdict = ("needs a human decision" if (landed.block_kind if landed else kind) in ("needs_input", "decision")
                            else "orchestration attention needed")
                 return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
             return f"Blocked {tid}{suffix}"
