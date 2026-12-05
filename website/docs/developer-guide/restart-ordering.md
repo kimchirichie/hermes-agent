@@ -3,7 +3,7 @@ title: "Ordered Graceful Restart (implementation plan)"
 description: "Plan: board-first, bounded, auto-resuming gateway restart — phases, in-flight request semantics, resume path, flag, tests, rollout"
 ---
 
-# Ordered graceful restart — implementation plan (rev 2)
+# Ordered graceful restart — implementation plan (rev 3)
 
 > **STATUS: PLAN, NOT SHIPPED BEHAVIOUR.** This page describes work to be done. The only part of it
 > that exists in `main-rick` today is the phased restart behind `agent.restart_phased`
@@ -15,31 +15,63 @@ description: "Plan: board-first, bounded, auto-resuming gateway restart — phas
 > `agent/kanban_restart_pause.py`, `agent/restart_soft_stop.py`, `gateway/restart_resume.py`,
 > `hermes_cli/boot_recovery.py`, `hermes_cli/kanban_shutdown_park.py`
 > **Evidence base:** the 2026-12-03 drain trace (2572 s, 99.4 % held by one wedged worker), the
-> read-only code map taken at `main-rick` `47f2d41688`, and review r1 (comment 8996 on `t_cb8fbeb0`).
-> **Revision:** rev 2, based on `1e26e11e46` (rev 1). See §0 for what changed and why.
+> read-only code map taken at `main-rick` `47f2d41688`, review r1 (comment 8996 on `t_cb8fbeb0`) and
+> review r2 (comment 9067 on `t_cb8fbeb0`).
+> **Revision:** rev 3, based on `bcf96f7149` (rev 2), which was based on `1e26e11e46` (rev 1). See
+> §0 for what changed since r2 and §0.1 for the r1 dispositions carried forward.
 > **Last updated:** 2026-12-05
 >
-> **RAN while writing this revision** (repo `.venv`, nothing written outside the process):
-> `resolve_stream_max_lifetime(180)` with `stream_max_lifetime: 120` → **180.0**; with a local stale
-> ceiling of 900 → **900.0**; `StreamLifetime` restarts its clock on a new attempt (so a cap kill is
-> retried); `active_voice` lease open → advance 901 s → prune → **0 leases**; `pragma
-> table_info(task_comments)` → id, task_id, author, body, created_at (**no run column**); live
-> `~/.hermes/config.yaml` → `agent.restart_phased: true`.
-> The three existing suites this plan cites were run for rev 1 on `main-rick` `47f2d41688`:
+> **RAN while writing this revision** (repo `.venv` at `bcf96f7149`, nothing written outside the
+> process):
+> - `_handle_stream_error(httpx.ReadError, …)` with `_request_cancelled = True` → **retry False**,
+>   `result = {'error': None, 'response': None}` (confirms r2's K3: the cancel branch drops the
+>   error).
+> - A `_StreamingCall` subclass whose `_call()` returns with nothing set (the cancel shape) →
+>   **`run()` returns `None`**; the same object with `_abandon_error = RestartPauseError(...)` →
+>   **`run()` raises `RestartPauseError`**.
+> - The abandon path with visible text delivered → `run()` returns the **partial stub**, not the
+>   error; with no deltas or only whitespace/think deltas → `run()` **raises**. So the pause error
+>   must bypass the stub explicitly, as r2 said. **Verified the proposed shape**: a `run()` with the
+>   `isinstance(error, RestartPauseError)` branch before the stub raises in all three cases (no
+>   deltas, invisible deltas, visible text), and 3b's set-`result["error"]`-and-return shape raises
+>   through `:3899` too.
+> - `_call()`'s `except InterruptedError` arm at `:3677-3680` sets `result["error"]` and returns —
+>   the shape 3b must copy, and it reaches `run()`'s `raise error` at `:3899` with no deltas sent.
+> - `resolve_stream_max_lifetime(180)` with `stream_max_lifetime: 120` → **180.0**; local stale 900 →
+>   **900.0**; `StreamLifetime.exceeded` restarts its clock on a new attempt (`:66-68`).
+> - `active_voice` lease open → advance 901 s → prune → **0 leases**.
+> - `pragma table_info(task_comments)` → id, task_id, author, body, created_at (**no run column**).
+> - live `~/.hermes/config.yaml` → `agent.restart_phased: true`.
+>
+> The three existing suites this plan cites were last run on `main-rick` `47f2d41688` for rev 1:
 > `tests/gateway/test_restart_phased.py` 18 passed; `tests/agent/test_kanban_restart_pause.py` +
-> `tests/gateway/test_restart_resume.py` 23 passed. They were not re-run for this revision because
-> this revision changes no code.
+> `tests/gateway/test_restart_resume.py` 23 passed. They were not re-run for rev 2 or rev 3 because
+> neither revision changes code.
 
-## 0. Changes since r1
+## 0. Changes since r2
+
+Review r2 (`t_cb8fbeb0`, comment 9067) returned REQUEST_CHANGES with **1 Critical** (K3) and
+**1 Important** (I7), plus 2 Minors. Dispositions:
+
+| # | Finding (r2) | Disposition | Where |
+|---|---|---|---|
+| **K3** | The claimed kill chain is false. `_handle_stream_error` returns False on `_request_cancelled` **without** assigning `result["error"]` (`chat_completion_helpers.py:3501-3503`), so `_call` returns with nothing set and `run()` **returns `None`**, not an error. `None` then fails `validate_response_shape` ("response is None", `turn_recovery.py:1579-1580`) and `retry_invalid_response` opens a turn-level retry or an eager fallback (`turn_response_check.py:247,291-301`), so checkpoint 3 never runs. Checkpoint 3b as a raise at the loop top (`:3662`) is outside the inner `try` (`:3665-3676`), so its guard is dead code and the raise dies on the worker thread — outcome again `None`. | **FIXED** | §4.2.4 is rewritten around the **`_abandon_wedged_worker` channel** (`chat_completion_stream_monitor.py:100-114`): the monitor sets `_abandon_error = RestartPauseError(...)` alongside `_request_cancelled` and the abort; `run()` already raises `_abandon_error` (`chat_completion_helpers.py:3891-3899`). The pause error **bypasses** `_partial_stream_stub` even when deltas were sent. Checkpoint 3b now **sets `result["error"]` and returns**, copying the `except InterruptedError` arm (`:3677-3680`), instead of raising. The chain paragraph is rewritten to name the real lines. A new §9 unit test drives a cancelled attempt through `run()` and asserts `RestartPauseError` is raised, not `None` returned. |
+| **I7** | The r1 I6 fix creates a double-worker window: `park_all_running` parks foreign workers it cannot signal; `park_run` sets the card `ready`/`review` with `worker_pid = NULL` (`kanban_shutdown_park.py:113-118`); boot recovery's `left_alone` covers only `status='running'` (`boot_recovery.py:128-136`), so the card is respawned while the wedged foreign worker is still alive. Two writers, one card. §4.4 Change 4's "boot recovery leaves it alone" is false for a parked card. | **FIXED** | §4.4 Change 4 no longer parks a card this process cannot signal. Such a card is **counted** for the phase-1 decision, **left `running`** at the budget, and logged (`restart: foreign worker <pid> left running`). Boot then keeps it `left_alone` — today's behaviour. The false sentence at l.305-307 is replaced. |
+| **M5** | `now + cap` (§3 l.116) vs `call_started + cap` (§4.2.4 l.204). | **TAKEN** | §3 and §4.2.4 now both say `min(restart_deadline_at, call_started + cap)` and §3 states why `call_started` is the anchor (a call already 120 s old at the pause does not get another 120 s). |
+| **M6** | Say how the dynamic check treats the partial-delivery continuation stub. | **TAKEN** | §4.2.4 states it: the pause error bypasses `_partial_stream_stub` via a `RestartPauseError` branch placed before the stub, so the pause reaches the turn whether or not deltas were sent (RAN in all three cases); partial text is dropped, no continuation stub is seeded, and the turn exits `kanban_restart_pause`. |
+
+No finding is deferred. §0.1 carries the r1 table forward unchanged, except the K1 row, which now
+points at the r2 K3 fix rather than at the mechanism r2 showed to be unimplementable.
+
+## 0.1 Changes since r1 (carried forward)
 
 Review r1 (`t_cb8fbeb0`, comment 8996) returned REQUEST_CHANGES with 2 Critical, 6 Important and 4
 Minor findings. Every one is listed here with its disposition. "FIXED" means the section named is
-rewritten so the finding no longer holds; "DEFERRED" names the reason and what bounds the risk
-instead.
+rewritten so the finding no longer holds.
 
 | # | Finding (r1) | Disposition | Where |
 |---|---|---|---|
-| **K1** | The request cap never reaches the call already in flight: the lifetime cap is frozen at monitor start (`chat_completion_stream_monitor.py:273`), floored at the stale timeout — 180 s remote, 900 s local (`stream_max_lifetime.py:35-36`, RAN) — and its kill is retried by the inner `_call` stream-retry loop (`chat_completion_helpers.py:3505`, `3658-3675`) before `turn_api_error.py` can see it. | **FIXED** | §4.2 checkpoint 4 is now a *dynamic* pause check inside `_poll_until_done` that bypasses `resolve_stream_max_lifetime` entirely and sets `_request_cancelled` so the kill is not retried; checkpoint 3b at the top of the `_call` retry loop raises a pause-typed error that `_handle_stream_error` refuses; checkpoint 3 pauses in `turn_api_error.py`. Codex's retry loop is covered at `codex_runtime.py:1437`; a single in-flight codex attempt is explicitly excluded, with the reason stated. |
+| **K1** | The request cap never reaches the call already in flight: the lifetime cap is frozen at monitor start (`chat_completion_stream_monitor.py:273`), floored at the stale timeout — 180 s remote, 900 s local (`stream_max_lifetime.py:35-36`, RAN) — and its kill is retried by the inner `_call` stream-retry loop (`chat_completion_helpers.py:3505`, `3658-3675`) before `turn_api_error.py` can see it. | **FIXED** | §4.2 checkpoint 4 is a *dynamic* pause check inside `_poll_until_done` that bypasses `resolve_stream_max_lifetime` entirely and takes the `_abandon_wedged_worker` channel so the kill is not retried (see §0 K3 — rev 2's version of this fix did not actually set an error and was rejected in r2); checkpoint 3b at the top of the `_call` retry loop sets `result["error"]` and returns; checkpoint 3 pauses in `turn_api_error.py`. Codex's retry loop is covered at `codex_runtime.py:1437`; a single in-flight codex attempt is explicitly excluded, with the reason stated. |
 | **K2** | The kill-mid-request e2e proves only that the worker ended, not that it paused itself; the straggler park produces the same end state, and a loopback fake provider gets the 900 s local stale ceiling. | **FIXED** | §9: board 30 s / cap 2 s; assert the handoff came from `build_handoff` (never `TIMEOUT_HANDOFF`/`FORCE_HANDOFF`), exit reason `kanban_restart_pause`, park reason `worker pause for gateway restart`, park before `board_s`, and exactly one connection accepted by the fake server. The 900 s local ceiling is named as the reason the cap must not go through the resolver. |
 | **I1** | Agent-side gating keys on "a phase is published", but `restart_phase` is published whenever `restart_phased` is on — which it is live — so the new checkpoints would fire with `restart_ordered: false`. A request-time re-read also has to update `runner._restart_phased`. | **FIXED** | §8: `restart_ordered` is published next to `restart_phase` (`run.py:3496-3499`) and every agent-side change keys on it; the request-time re-read (`restart_when_idle.py:195`) re-runs `load_phase_settings()` and reassigns `_restart_phase_settings` **and** `_restart_phased`. |
 | **I2** | §5's freshness drop rested on "the publisher and the worker are the same process", which is false: workers are detached (`kanban_db_dispatch.py:3136`), so a phase can outlive its publisher. | **FIXED** | §5: a phase is honoured only while the published wall-clock `restart_deadline_at` is in the future (plus a 5 s margin). Boot still clears the keys (`run_startup.py:959`). The same-process premise is deleted. |
@@ -62,8 +94,8 @@ has finished:
 
 | # | Phase | Entry condition | Exit condition | Budget |
 |---|-------|-----------------|----------------|--------|
-| 1 | **Board stops** | `restart_requested` is set | every owned kanban run is parked with a handoff, and no worker — owned or detached — has a model request on the wire | 360 s hard (`restart_board_budget`), target 300 s |
-| 2 | **Sessions pause** | phase 1 exit **and** zero live worker processes (asserted, logged) | every chat turn has soft-stopped or been marked resumable; agent work is idle | 90 s (`restart_sessions_budget`, currently inert — §6.1) |
+| 1 | **Board stops** | `restart_requested` is set | every owned kanban run is parked with a handoff; every foreign live worker is counted and left alone (§4.4.4); no worker this process can signal is still mid-request | 360 s hard (`restart_board_budget`), target 300 s |
+| 2 | **Sessions pause** | phase 1 exit **and** no owned run live (asserted, logged); a foreign worker may still be alive and is logged, not waited for | every chat turn has soft-stopped or been marked resumable; agent work is idle | 90 s (`restart_sessions_budget`, currently inert — §6.1) |
 | 3 | **Gateway restarts** | phase 2 exit, or the hard deadline force point | process exits, supervisor boots the new one | stop reserve 45 s, absolute deadline 600 s |
 | 4 | **Resume** | new gateway is up, before the kanban dispatcher opens | every parked card is runnable and every paused session has a turn scheduled | no wall-clock bound; must be complete before dispatch opens |
 
@@ -113,14 +145,17 @@ definition applies to one `relay_llm.stream` physical attempt.
 
 **"Finishing it."** The worker may keep reading that one exchange until either it completes or the
 dynamic pause deadline (§4.2.4) expires. The deadline is
-`min(restart_deadline_at, now + agent.restart_request_completion_cap)` — computed in the monitor
-process at every poll, **not** routed through `resolve_stream_max_lifetime`, whose floor makes a
-120 s cap 180 s remote and 900 s local (RAN; `agent/stream_max_lifetime.py:35-36`). On completion
+`min(restart_deadline_at, call_started + agent.restart_request_completion_cap)` — where
+`call_started` is the wall-clock start of the current stream attempt, read by the monitor at every
+poll, and **not** routed through `resolve_stream_max_lifetime`, whose floor makes a 120 s cap 180 s
+remote and 900 s local (RAN; `agent/stream_max_lifetime.py:35-36`). The anchor is `call_started`, not
+`now` (r2 M5): a call that is already 120 s old when the pause is published gets **no** extra time,
+because the budget is meant to bound the call, not extend it — the pause deadline never exceeds
+`restart_deadline_at` either. On completion
 the response is **kept in memory only**: its tool calls do **not** run, and nothing is persisted for
 it (`run_tool_round` persists before it executes, so dropping it leaves no orphaned call). On
-deadline expiry the stream is aborted by the same cancel-and-close path the lifetime killer uses
-(`agent/chat_completion_stream_monitor.py:228-239`), the partial text is dropped, and the turn
-unwinds to the pause path with `turn_exit_reason = kanban_restart_pause`.
+deadline expiry the stream is aborted by the abandon path (§4.2.4), the partial text is dropped, and
+the turn unwinds to the pause path with `turn_exit_reason = kanban_restart_pause`.
 
 **"Pauses inside the card."** The worker writes a `[handoff]` comment naming what is done, the exact
 next step, and any tool calls it is abandoning; then parks the card (run `interrupted`, status
@@ -128,16 +163,23 @@ next step, and any tool calls it is abandoning; then parks the card (run `interr
 `complete` or `review` as a side effect of a restart, and no further tool call may run after the
 pause is decided.
 
-**"No worker is mid-request."** Two clauses, both required:
+**"No worker is mid-request."** Two clauses, both required, plus the foreign-worker exception r2's
+I7 forced:
 1. **Owned runs:** no kanban run this process owns is `running` — `count_owned_runs`
    (`hermes_cli/kanban_shutdown_park.py:164-186`), where "owned" is the `owner_admitted` pid being
-   this process or the worker being its direct child (`:82-92`).
-2. **Every run, owned or not:** no `running` card on any live board has a live worker process —
-   `status='running' AND worker_pid IS NOT NULL` filtered through `_worker_alive(pid,
-   worker_started_at)` (`hermes_cli/kanban_db_dispatch.py:373-386`, which also rejects a recycled
-   pid). This is the clause r1's I6 added: kanban workers are detached (`start_new_session=True`,
-   `kanban_db_dispatch.py:3136`) and outlive the gateway that spawned them, so clause 1 alone can
-   report zero while a worker from a previous generation is mid-request.
+   this process or the worker being its direct child (`:80-92`).
+2. **Every run, owned or not — counted, not necessarily parked:** no `running` card on any live board
+   has a live worker process — `status='running' AND worker_pid IS NOT NULL` filtered through
+   `_worker_alive(pid, worker_started_at)` (`hermes_cli/kanban_db_dispatch.py:373-386`, which also
+   rejects a recycled pid). This is the clause r1's I6 added: kanban workers are detached
+   (`start_new_session=True`, `kanban_db_dispatch.py:3136`) and outlive the gateway that spawned
+   them, so clause 1 alone can report zero while a worker from a previous generation is mid-request.
+   **r2's I7 limit:** a live worker this process cannot signal is counted for the phase-1 decision
+   but **not parked** (§4.4 Change 4). Parking it would clear `worker_pid` and set the card `ready`
+   while the process is still alive, and boot recovery's `left_alone` covers only `status='running'`
+   (`hermes_cli/boot_recovery.py:128-136`), so the dispatcher would respawn a second worker beside
+   it. Phase 1 therefore exits on "every owned run parked, and every foreign live worker logged and
+   left `running`", not on "zero live workers".
 
 The managed-worker census (`gateway/session_runtime_workers.py:19-44`) adds a third, defensive
 clause: it must hold no unit for a worker whose run was parked in the last 5 s (the SIGTERM window).
@@ -179,8 +221,9 @@ bounded restart.
 ### 4.2 Make the pause reachable from inside a request
 
 Checkpoints 1, 2, 3, 3b and 4, in the order a worker hits them, plus the codex retry boundary
-(item 5). 1 and 2 exist today; 3b, 4 and 5 are new and are the ones that make r1's K1 false. All of
-them call the same pair:
+(item 5). 1 and 2 exist today; 3b, 4 and 5 are new and are the ones that make r1's K1 false, as
+corrected for r2's K3. 3 (turn level) is changed to handle a pause error before anything else
+classifies it. All of them call the same pair:
 `pause_requested(agent)` (§8 — keyed on `restart_ordered`) and `pause_run(messages)`.
 
 1. **Before the next provider call** — exists (`agent/turn_iteration_prep.py:409-416`).
@@ -191,9 +234,12 @@ them call the same pair:
    is now the *fallback* checkpoint, not the primary one: it only runs after the inner stream-retry
    loop is exhausted, which is exactly why r1's K1 held. It stays because a turn-level retry can
    still be reached by an error that the inner loop does not retry (a 429, an auth failure).
-   *Change:* at the top of `handle_api_error`, before classification, call `pause_requested(agent)`;
-   if true, `pause_run(messages)`, and return an interrupted result carrying
-   `turn_exit_reason = kanban_restart_pause` (built the same way as checkpoint 2's exit).
+   *Change:* at the **very top** of `handle_api_error`, before
+   `recover_before_classification` (`agent/turn_api_error.py:84-89`, which can return
+   `_verdict("continue")` and swallow the error into a retry), handle
+   `RestartPauseError` first: `pause_run(messages)`, and return an interrupted result carrying
+   `turn_exit_reason = kanban_restart_pause` (built the same way as checkpoint 2's exit). Then the
+   general `pause_requested(agent)` check runs before classification; if true, the same exit.
 4. **Inside the request — the dynamic pause deadline** — *new*, and the fix for K1.
    In `_poll_until_done` (`agent/chat_completion_stream_monitor.py:262-301`), beside the existing
    `self._check_stream_lifetime()` at `:298`, add `self._check_restart_pause()`:
@@ -202,28 +248,69 @@ them call the same pair:
      on a cached record).
    * Honours it only while `restart_deadline_at` is in the future (§5) and a phase is published.
    * Computes `pause_deadline = min(restart_deadline_at, call_started + restart_request_completion_cap)`
-     and, once `time.time() >= pause_deadline`, performs **the lifetime killer's own sequence**
-     (`:228-239`): set `_lifetime_kill`-equivalent state, `_cancel_current_stream_attempt(
-     "restart_pause_kill")`, `clients.close_once("restart_pause_kill")`,
-     `_shutdown_stale_attempt_socket(...)`, and — the part that makes the kill final — set
-     `self._request_cancelled["value"] = True` **before** the abort.
-   * `_request_cancelled` is what stops the retry: `_handle_stream_error` returns False immediately
-     on it (`agent/chat_completion_helpers.py:3501-3503`), so `_call` exits with the error in
-     `result["error"]` instead of opening attempt 2 (`:3658-3675`). `run()` then raises it
-     (`:3896-3899`, no deltas were sent), `perform_api_call` lets it out of the retry loop
-     (`agent/conversation_loop.py:1621-1622`), and `handle_api_error` — checkpoint 3 — pauses. The
-     chain is named in full because rev 1 stopped at "the error lands in checkpoint 3" and r1
-     correctly showed the inner loop intercepts it first.
+     (§3; `call_started` is the attempt's own start, so an old call gets no fresh budget) and, once
+     `time.time() >= pause_deadline`, performs **the lifetime killer's own sequence**
+     (`:208-239`): `_cancel_current_stream_attempt("restart_pause_kill")`,
+     `clients.close_once("restart_pause_kill")`, `_shutdown_stale_attempt_socket(...)`, and then the
+     part that makes the kill final — it takes **the abandon channel**
+     (`_abandon_wedged_worker`, `:100-114`), not the plain cancel:
+     1. `self._request_cancelled["value"] = True` **before** the abort, so the worker's transport
+        error is treated as a cancel, not a network error;
+     2. `self._abandon_error = RestartPauseError("gateway restart: pausing this card …")`;
+     3. `self._call_done.set()` so the monitor stops and `run()` proceeds to translate the outcome.
+
+   * **Why the abandon channel and not just `_request_cancelled` (K3).** r2 is right: the plain
+     cancel is not enough. `_handle_stream_error` returns False on `_request_cancelled` **without
+     setting `result["error"]`** (`agent/chat_completion_helpers.py:3501-3503`), so `_call` returns
+     with nothing set and `run()` falls through to `return None` (`:3890-3905`) — `error`, `response`
+     and `_abandon_error` are all None. **RAN** at `bcf96f7149`: the cancel branch gives
+     `retry False | result {'error': None, 'response': None}`, and that shape makes `run()` return
+     `None`. `_abandon_error` is the existing channel that fixes exactly this: `run()` raises it
+     whenever it is set (`:3891-3899`), and **RAN**: the same object with `_abandon_error =
+     RestartPauseError(...)` raises instead of returning None.
+   * **The pause error bypasses `_partial_stream_stub`.** `run()`'s stub branch (`:3897-3898`)
+     returns a continuation stub whenever `deltas_were_sent["yes"]` — **RAN**: with visible text
+     delivered, `run()` returns the stub and the error never reaches the turn. For a pause that is
+     wrong: the stub would make the loop continue from partial text on a card that is being parked.
+     So `run()` gets one new branch **before** the stub: `if isinstance(error, RestartPauseError):
+     raise error`, so the pause reaches the turn whatever `deltas_were_sent` says (RAN: without that
+     branch, visible text gives the stub; with it, the raise happens in both cases). The abandon
+     path also skips `_forget_invisible_deltas` for a pause, which would otherwise log the pause as
+     an undelivered stream failure — noise on a deliberate stop, and it resets delivery tracking
+     that the pause does not use. The partial text is dropped with the attempt. This is r2's M6 and
+     the reason K1's fix must be named in full rather than left as "set the flag".
+   * `_request_cancelled` still does its own job — it stops the **inner** retry: `_handle_stream_error`
+     returns False immediately on it (`:3501-3503`) so `_call` does not open attempt 2. The error
+     then surfaces through the abandon channel rather than `result["error"]`.
    * It never consults `self._lifetime` and never calls `resolve_stream_max_lifetime`: the 180 s /
      900 s floor is the exact reason a configured cap cannot be reused here.
 
+   **The chain, named end to end (r2 K3).** Monitor deadline reached → `_request_cancelled` set →
+   abort → `_abandon_error = RestartPauseError` → worker unwinds with a transport error →
+   `_handle_stream_error` returns False on `_request_cancelled` (no retry, no attempt 2) →
+   `_call` returns → `run()` raises `_abandon_error` (`:3891-3899`) → `perform_api_call` lets it out
+   (`agent/turn_api_call.py:162` is never reached on a raise) → `_run_api_retry_loop` catches it as
+   `api_error` (`agent/conversation_loop.py:1621-1626`) → `handle_api_error` — checkpoint 3 — sees
+   `RestartPauseError` as an exception and pauses. The turn-level `validate_response_shape` /
+   `retry_invalid_response` path (`turn_response_check.py:247`) is **never entered**, because there
+   is no `None` response to validate.
+
    **Checkpoint 3b — top of the `_call` retry loop.** Beside the existing
    `if self.agent._interrupt_requested:` at `agent/chat_completion_helpers.py:3662-3664`, add the
-   same pause check. When it is true, raise `RestartPauseError` (a new, non-transient exception
-   type) instead of opening the next attempt. `_handle_stream_error` gets one line at its top —
-   `if isinstance(e, RestartPauseError): self.result["error"] = e; return False` — so the error is
+   same pause check. When it is true, **set `self.result["error"] = RestartPauseError(...)` and
+   `return`** — the same shape as the `except InterruptedError` arm at `:3677-3680` — instead of
+   raising. Raising there was r2's finding: the check at `:3662` sits **outside** the inner `try`
+   (`:3665-3676`) that calls `_handle_stream_error`, so a raise escapes `_call` on the worker thread
+   and dies with it, leaving `result` unset — outcome `None` again (**RAN**). Setting `result` and
+   returning goes through the same channel the interrupt already uses, and the pause branch added
+   above for checkpoint 4 (`if isinstance(error, RestartPauseError): raise error`) makes it reach the
+   turn **whatever `deltas_were_sent` says** — that matters here, because 3b can follow an earlier
+   attempt that already delivered text, and the plain stub branch would otherwise turn the pause into
+   a continuation. With no deltas sent it would have raised at `:3899` anyway.
+   `_handle_stream_error` gets one line at its top — `if isinstance(e, RestartPauseError):
+   self.result["error"] = e; return False` — so a pause raised from *inside* the wire call is
    **never** retried, never classified as a timeout, and never falls into the
-   `StreamLifetimeExceeded` transient branch at `:3505`. It propagates to checkpoint 3 and pauses.
+   `StreamLifetimeExceeded` transient branch at `:3505`.
 
    This is the checkpoint the 2026-12-03 holder would have hit at 11:57, 12:08, 12:19 and 12:29 —
    the four retries the trace shows — *before* the next attempt opened, so it would have stopped the
@@ -233,8 +320,15 @@ them call the same pair:
    "codex_responses"` does not use `chat_completion_stream_monitor.py`: it streams through
    `relay_llm.stream` inside `run_codex_stream`, with its own attempt loop
    (`agent/codex_runtime.py:1437`) and its own interrupt check at `:1440-1441`. **Change:** add the
-   pause check beside that interrupt check and raise the same `RestartPauseError`; the caller's
-   turn-level checkpoint 3 pauses. **Explicitly excluded:** one in-flight codex *attempt* is not
+   pause check beside that interrupt check and **raise** the same `RestartPauseError`; here raising
+   is correct, unlike 3b, because `run_codex_stream` is called on the caller's thread through
+   `_stream_codex_passthrough` → `perform_api_call` (`agent/chat_completion_helpers.py:2439-2447`),
+   not on the `_call` worker thread — the exception reaches `_run_api_retry_loop`'s
+   `except Exception as api_error` (`agent/conversation_loop.py:1621-1626`) and the turn-level
+   checkpoint 3 pauses. (The non-streaming sibling `_NonStreamRequest.run()` raises
+   `result["error"]` the same way at `agent/chat_completion_nonstream.py:314-315`, so a
+   `RestartPauseError` set into that result also surfaces correctly.)
+   **Explicitly excluded:** one in-flight codex *attempt* is not
    bounded by this plan, because nothing in that path owns a per-attempt clock (there is no
    `StreamLifetime` in `codex_runtime.py`). A codex attempt that never returns is therefore ended
    only by the board budget's straggler park (`restart_phases.py:117-126` → `signal_parked`). This
@@ -253,13 +347,14 @@ decided do not run** — checkpoint 2 sits before `run_tool_round`, not after it
 ### 4.3 Carry the handoff the worker actually earned
 
 *Change.* `park_board_stragglers` (`gateway/restart_phases.py:117-126`) currently writes
-`TIMEOUT_HANDOFF` unconditionally. Before writing, look for a `[handoff]` comment written during the
-**current run**: `task_comments` has no run column (RAN: id, task_id, author, body, created_at), so
+`TIMEOUT_HANDOFF` unconditionally for every card it parks. Before writing, look for a `[handoff]`
+comment written during the **current run**: `task_comments` has no run column (RAN: id, task_id,
+author, body, created_at), so
 the join is `task_comments.created_at >= task_runs.started_at` for the card's `current_run_id`
 (`task_runs` has `started_at`, `hermes_cli/kanban_db.py:952`). If such a comment exists, do not
 overwrite it — append one line,
 `gateway restart: parked at the <n>s board budget while this handoff was current`, and park.
-The park must still precede the signal (`park_owned_runs_best_effort` → `signal_parked`,
+The park must still precede the signal (`park_all_running` → `signal_parked`,
 `hermes_cli/kanban_shutdown_park.py:189-200`).
 
 *Change.* In `build_handoff` (`agent/kanban_restart_pause.py:62-68`) add: the pending tool calls the
@@ -285,9 +380,13 @@ lie the rollout will read as evidence.
 
 *Change 2 — the budget is the only thing that ends phase 1 early.* `decide_phase` already returns
 `SESSIONS` when `live_kanban_runs()==0`; keep that, but redefine `live_kanban_runs` to the §3
-two-clause count (owned runs **plus** every live worker process on every live board). A worker that
-finishes and pauses on its own shortens phase 1; a worker that does not is cut at 360 s with its
-handoff.
+two-clause count (owned runs **plus** every live worker process on every live board, owned or not). A
+worker that finishes and pauses on its own shortens phase 1; a worker that does not is cut at 360 s
+with its handoff. A **foreign** worker that cannot be signalled keeps `live_kanban_runs` non-zero for
+the full budget, and then `elapsed >= board_s` (`gateway/restart_phases.py:112`) advances the phase
+anyway — it is logged and left `running` (§4.4 Change 4), never waited for past the budget. That is
+the only case where phase 2 begins with a live kanban worker, and §5's WARNING tripwire must not fire
+for it: the tripwire counts **owned** runs, not the §3 clause-2 count.
 
 *Change 3 — never wait past the budget for a straggler.* Today `park_board_stragglers` is called on
 every tick after `board_s`; it is idempotent (`_restart_board_parked`) and best-effort. Add: after
@@ -295,29 +394,65 @@ parking, `await` (bounded 5 s) the managed-worker census for those pids. If any 
 `restart: worker <pid> survived SIGTERM` and continue — the hard deadline, not the worker, owns the
 clock.
 
-*Change 4 (I6) — park and count workers this process does not own.* `park_owned_runs` only parks
-runs whose `owner_admitted` pid is this process or whose worker is its child (`:82-92`). Add
-`park_all_running(handoff)`: for every live board, select `status='running' AND worker_pid IS NOT
-NULL`, filter `_worker_alive`, park each with `park_run` (a board write, safe from any process),
-and **signal only the ones `_owned_by_this_process` accepts** — signalling a foreign worker would
-hit a process we do not own. A foreign worker therefore parks (so the board phase can complete) but
-keeps running until its own next checkpoint pauses it — which is guaranteed by §4.2.1/2 once the
-phase is honoured under §5's deadline bound. If it never reaches a checkpoint, boot recovery leaves
-it alone (`plan_board` keeps a live pid as `left_alone`, `boot_recovery.py:128-136`) and the next
-restart's budget parks it again. That is the residual gap, and it is written down here rather than
-hidden: a foreign worker wedged inside one provider call is not killable by this gateway.
+*Change 4 (I6, corrected for I7) — count every live worker; park only the ones this process can
+signal.* `park_owned_runs` only parks runs whose `owner_admitted` pid is this process or whose worker
+is its child (`hermes_cli/kanban_shutdown_park.py:80-92`). Two separate needs, and r2's I7 is right
+that rev 2 conflated them:
+
+1. **Count.** The phase-1 decision must see every live worker, owned or not, so
+   `live_kanban_runs` (§4.4 Change 2) counts every `running` card on every live board whose
+   `worker_pid` passes `_worker_alive` (`hermes_cli/kanban_db_dispatch.py:373-386`, which also
+   rejects a recycled pid). A foreign worker therefore keeps phase 1 open for its full budget even
+   though this gateway cannot end it.
+2. **Park, only where a signal can follow.** Add `park_all_running(handoff)` but make it
+   **refuse foreign cards**: select `status='running' AND worker_pid IS NOT NULL`, filter
+   `_worker_alive`, then partition on `_owned_by_this_process` (`:80-92`). Owned cards are parked
+   with `park_run` and signalled (today's path). A **foreign** card is **not parked** — it is counted
+   and logged, `restart: foreign worker <pid> on <board>/<task> cannot be signalled; left running`,
+   and it stays `running` with its `worker_pid` intact at the budget.
+
+**Why a foreign card must not be parked (I7).** `park_run` writes `status = retry_status` and
+`worker_pid = NULL` (`hermes_cli/kanban_shutdown_park.py:113-118`). Boot recovery treats a
+`status='running'` row with a live pid as `left_alone` (`hermes_cli/boot_recovery.py:128-136`) and
+never touches a `ready` row with a live foreign worker at all — so a parked foreign card is
+respawned by the dispatcher while the wedged foreign worker is **still alive in the same workspace**.
+Two writers on one card is worse than a card that misses its budget: it can corrupt the card's
+state, double-spend a retry, or interleave two runs' writes. Leaving it `running` is exactly today's
+behaviour, and boot keeps it `left_alone`.
+
+What a foreign worker does on its own is unchanged from rev 2 and guaranteed by §4.2.1/2: once the
+phase is honoured under §5's deadline bound, its next checkpoint pauses it, and its own pause path
+(§4.2.4) parks it from the worker side — a park this process never wrote. If it never reaches a
+checkpoint, it stays `running`, boot leaves it alone, and the next restart's budget counts it again.
+That is the residual gap, and it is written down here rather than hidden: a foreign worker wedged
+inside one provider call is not killable by this gateway, and the plan deliberately does not pretend
+otherwise by writing a park it cannot back with a signal.
+
+The phase-1 exit condition (§3 clause 2) therefore cannot be "zero live workers" when a foreign
+worker is wedged. It is: **every owned run parked, and every live worker either parked by this
+process or logged as foreign and left alone at the budget.** The ordering guarantee (workers first,
+sessions after) still holds because a foreign worker's own pause path is bounded by the same
+deadline the gateway enforces (§5).
+
+*Wiring:* `park_board_stragglers` (`gateway/restart_phases.py:117-126`) calls `park_all_running`
+instead of `park_owned_runs_best_effort`, and `signal_parked` receives only the owned subset it
+returns. The handoff rules of §4.3 apply to the owned subset; a foreign card gets no comment written
+on its behalf, because nothing about its run is ending.
 
 ## 5. Phase 2 — sessions pause only after the board is quiet
 
 *Change.* Enforce the ordering at the publisher, not in every agent:
 
-* `SESSIONS` is published only after the park (4.4.1) and only when the §3 two-clause count is
-  zero. If it is published with a non-zero count, log
+* `SESSIONS` is published only after the park (4.4.1) and only when the **owned** run count is zero
+  (`count_owned_runs`, `hermes_cli/kanban_shutdown_park.py:164-186`). A foreign worker cannot be
+  waited for (§4.4.4), so it is deliberately not part of this gate. If `SESSIONS` is published with
+  a non-zero **owned** count, log
   `restart ordering violated: sessions phase with N live kanban run(s)` at WARNING — this is the
   rollout's tripwire, and it must never be a per-turn database read.
 * `agent/restart_soft_stop.py:87-96` already returns False unless the phase is `None`, `sessions` or
-  `force`; keep it. With the publisher fixed, "only when no worker is mid-request" holds by
-  construction.
+  `force`; keep it. With the publisher fixed, "only when no worker is mid-request" holds for every
+  worker this process can end. A foreign worker that survives the budget is the one exception, and
+  it is logged rather than asserted away (§4.4 Change 4).
 * **Drop the freshness requirement, bound by the deadline instead (I2).** `pause_requested`
   (`agent/kanban_restart_pause.py:26-36`) currently needs `restart_pending()`, which is False when
   `gateway_state.json` is older than 120 s (`gateway/status.py:1219-1226`). r1's I2 is right that
@@ -530,7 +665,7 @@ deleted after claim), and keep the old assertion for flag-off.
 | `agent.restart_request_completion_cap` | 120 | Seconds one in-flight provider request may take after the pause is requested, counted from the call's own start and clamped by `restart_deadline_at`. Applied by the monitor's dynamic check, never through `resolve_stream_max_lifetime`. |
 | `agent.restart_board_budget` | 360 | Phase 1 hard budget (unchanged default). |
 | `agent.restart_sessions_budget` | 90 | Phase 2 budget, now actually enforced. |
-| `agent.restart_hard_deadline` / `restart_stop_reserve` | 600 / 45 | Unchanged; force at 555 s. |
+| `agent.restart_hard_deadline` / `agent.restart_stop_reserve` | 600 / 45 | Unchanged; force at 555 s. |
 | `agent.restart_voice_intent_max_age` | 43200 | Seconds a `voice_last_session.json` record may be old and still produce a resume intent. |
 
 Rules:
@@ -570,8 +705,9 @@ Existing suites are extended, not replaced. New files are named.
 | Test | File | What it pins |
 |------|------|--------------|
 | Pause at the retry boundary | `tests/agent/test_kanban_restart_pause.py` | A failing provider attempt under a published **ordered** phase does **not** start attempt 2; the card is parked with the pause exit reason. Also: with `restart_ordered` false and `restart_phased` true, attempt 2 **does** start (flag-off is today's code). |
-| Dynamic pause deadline aborts one call | `tests/agent/test_kanban_restart_pause.py` | `restart_request_completion_cap=2` with a provider that accepts and never responds: the monitor's check cuts the stream at ~2 s, `_request_cancelled` is set, `_handle_stream_error` returns False, and no second connection is opened. Parameterised over `base_url` loopback **and** a remote-looking URL to prove the cap is not floored at 180 s / 900 s. |
-| Pause-typed error is never retried | `tests/agent/test_kanban_restart_pause.py` | `RestartPauseError` raised at the top of `_call`'s loop is not classified transient, does not open attempt 2, and reaches the turn-level checkpoint. |
+| Dynamic pause deadline aborts one call | `tests/agent/test_kanban_restart_pause.py` | `restart_request_completion_cap=2` with a provider that accepts and never responds: the monitor's check cuts the stream at ~2 s, `_request_cancelled` is set, `_abandon_error` is a `RestartPauseError`, `_handle_stream_error` returns False, and no second connection is opened. Parameterised over `base_url` loopback **and** a remote-looking URL to prove the cap is not floored at 180 s / 900 s. |
+| **Cancelled attempt raises `RestartPauseError` out of `run()` (K3)** | `tests/agent/test_kanban_restart_pause.py` | The unit test r2 asked for, asserting the **fixed** contract (not today's defect): drive a cancelled attempt through `_StreamingCall.run()` with `_request_cancelled = True` **and** `_abandon_error = RestartPauseError(...)` (the monitor's pause shape) and assert `run()` **raises `RestartPauseError`** and never returns `None`. Repeat with visible text delivered (`deltas_were_sent`/`_current_streamed_assistant_text` set) and assert the raise still happens — the pause **bypasses** `_partial_stream_stub`. Repeat with `_request_cancelled` set but **no** `_abandon_error`, asserting `run()` does **not** raise a pause error (it returns `None`) — that documents why the plain cancel is insufficient, so a future refactor that drops `_abandon_error` fails here rather than silently reopening the turn-level retry. Also assert `_forget_invisible_deltas` was not run for the pause (delivery tracking untouched). |
+| Pause-typed error is never retried | `tests/agent/test_kanban_restart_pause.py` | `RestartPauseError` **set into `result["error"]` and returned** at the top of `_call`'s loop opens no attempt 2, is not classified transient, and reaches the turn-level checkpoint 3 (the turn exits `kanban_restart_pause`). A `RestartPauseError` passed **into** `_handle_stream_error` is also refused (returns False, `result["error"]` set), so it never falls into the `StreamLifetimeExceeded` transient branch at `chat_completion_helpers.py:3505`. |
 | Handoff names abandoned tool calls | `tests/agent/test_kanban_restart_pause.py` | `build_handoff` includes tool names + arg digest from the dropped response, and the reworded disk claim (M3). |
 | Straggler park keeps the worker's handoff | `tests/gateway/test_restart_phased.py` | An existing `[handoff]` comment from the current run (`created_at >= task_runs.started_at`) is preserved (one line appended) rather than replaced by `TIMEOUT_HANDOFF`. |
 | Park happens before `sessions` is published | `tests/gateway/test_restart_phased.py` | Ordering assertion on the tick's side effects; also asserts the WARNING tripwire when a run is live at publish. |
@@ -579,7 +715,7 @@ Existing suites are extended, not replaced. New files are named.
 | Stale phase is ignored past its deadline | `tests/agent/test_kanban_restart_pause.py` | Phase `board` + `restart_deadline_at` 10 minutes in the past ⇒ no pause fires; the same record with a live deadline ⇒ pause fires. This replaces rev 1's "stale file is fine" test and is the §5 bound. |
 | `restart_ordered` gates the agent side | `tests/gateway/test_restart_phased.py` | `restart_phased: true, restart_ordered: false` publishes `restart_ordered: false` next to the phase, and a worker under that record pauses only at the pre-existing checkpoints (today's behaviour). |
 | Request-time re-read flips both fields | `tests/gateway/test_restart_phased.py` | Editing config between boot and `request_restart` sets `runner._restart_phase_settings` **and** `runner._restart_phased`; rollback without a restart works. |
-| Detached/foreign worker is counted | `tests/gateway/test_restart_phased.py` | A `running` card whose `worker_pid` is alive but not owned keeps `live_kanban_runs` non-zero, so `sessions` is not published; the budget parks it and signals only owned pids. |
+| Detached/foreign worker is counted, not parked (I7) | `tests/gateway/test_restart_phased.py` | A `running` card whose `worker_pid` is alive but not owned keeps `live_kanban_runs` non-zero, so `sessions` is not published early; at the budget the card is **still `running` with its `worker_pid` intact** (asserted), no `interrupted` event was written for it, and the `restart: foreign worker <pid> … left running` log line was emitted. Then a simulated boot (`plan_board`) reports it as `left_alone` and the dispatcher spawns nothing beside it. Owned pids are parked and signalled in the same test. |
 | Cron does not admit during a phased wait | `tests/cron/test_restart_dispatch_gate.py` (new) | `can_dispatch` is False while `restart_ordered` and a request is pending; a due one-shot keeps its grace and fires once after boot (`cron/dispatch_hold.py`); the gate is installed only for `InProcessCronScheduler` (asserted, so the scope limit of §4.1 is pinned rather than assumed). |
 | Cron refire respects delivery evidence | `tests/gateway/test_restart_resume.py` | A casualty with `last_delivery_unverified` set (or an `attempting` ledger row) is **not** refired and is reported; one with empty delivery fields is refired. A bare `interrupted` error text is no longer a shutdown match. |
 | Delegation spawn refused during wind-down | `tests/agent/subagents/test_spawn_gate.py` (new) | Spawn returns a clear refusal; `list/steer/stop` still work. |
@@ -619,8 +755,10 @@ accepted connections.
 4. **It happened before `board_s`.** Park timestamp minus the restart anchor < 30 s (asserted with
    a generous upper bound, e.g. < 20 s, so a loaded box does not flake).
 5. **Exactly one connection reached the fake server.** `handler.accepted == 1`. Two or more proves a
-   stream retry or a turn retry happened — which is precisely what checkpoint 4's
-   `_request_cancelled` and checkpoint 3b's non-retried error exist to prevent.
+   stream retry or a turn retry happened — which is precisely what checkpoint 4's `_abandon_error`
+   plus `_request_cancelled` and checkpoint 3b's set-and-return error exist to prevent. Under rev 2's
+   design this assertion failed: the cancel left no error, `run()` returned `None`, and
+   `retry_invalid_response` opened a second connection (r2 K3).
 6. The gateway then reaches `force` and stops without any external signal, and after a simulated boot
    the card is `ready` and a second run starts.
 7. SIGKILL variant, unchanged: kill -9 the worker while the request is in flight, run boot recovery,
@@ -677,8 +815,8 @@ No gateway restart is performed by this card. Rollout steps 2–4 belong to whoe
 
 ## 12. Gap ledger — every finding, and where it is answered
 
-Trace (`t_1aff23bb`), code map (`t_ec8fd94c`) and review r1 (`t_cb8fbeb0`, comment 8996). "Deferred"
-means deliberately out of this plan, with the reason.
+Trace (`t_1aff23bb`), code map (`t_ec8fd94c`), review r1 (`t_cb8fbeb0`, comment 8996) and review r2
+(`t_cb8fbeb0`, comment 9067). "Deferred" means deliberately out of this plan, with the reason.
 
 | # | Finding | Disposition |
 |---|---------|-------------|
@@ -701,25 +839,28 @@ means deliberately out of this plan, with the reason.
 | C8 | Local voice sessions are deliberately left `unknown` / untouched | §7.3 (and the contract test rewrite) |
 | C9 | Delegations and cron hold the wait with no bound (non-phased) | §6.3 — not part of the ordered gates; cut at force and resumed/refired |
 | **C10** | Request cap frozen at monitor start, floored at the stale timeout (180 s / 900 s) | §4.2.4 — dynamic check in `_poll_until_done`, bypassing `resolve_stream_max_lifetime` (r1 K1) |
-| **C11** | A lifetime kill is retried by the inner `_call` stream-retry loop before any turn-level checkpoint | §4.2.4 (`_request_cancelled` before the abort) + §4.2.5 (`RestartPauseError` never retried) (r1 K1) |
+| **C11** | A lifetime kill is retried by the inner `_call` stream-retry loop before any turn-level checkpoint | §4.2.4 (`_request_cancelled` before the abort) + §4.2 checkpoint 3b (`RestartPauseError` set into `result["error"]` and never retried) (r1 K1; corrected in r3, see C15) |
 | **C12** | Voice leases expire after 900 s idle, so an overnight session writes no intent | §7.3 — durable last-voice-session record with a stated age bound (r1 I3) |
 | **C13** | Cron refire matches a bare `interrupted`, so a partial outward send can deliver twice | §6.3 refire rule + narrowed regex (r1 I5) |
-| **C14** | Detached workers outlive the gateway; `count_owned_runs` skips them | §3 clause 2, §4.4.4 (r1 I6) |
+| **C14** | Detached workers outlive the gateway; `count_owned_runs` skips them | §3 clause 2, §4.4.4 — counted for phase 1 (r1 I6) |
+| **C15** | A monitor cancel leaves no error behind: `_handle_stream_error` returns False on `_request_cancelled` without setting `result["error"]` (`chat_completion_helpers.py:3501-3503`), so `run()` returns `None`, `validate_response_shape` rejects it and `retry_invalid_response` opens a turn-level retry or an eager fallback — checkpoint 3 never runs. Checkpoint 3b as a raise at the loop top is outside the inner `try`, so it dies on the worker thread (r2 K3) | §4.2.4 — the pause takes the `_abandon_error` channel (`run()` raises it at `:3891-3899`), bypasses `_partial_stream_stub`, and 3b sets `result["error"]` and returns; §9 has the unit test that pins it |
+| **C16** | Parking a foreign worker clears `worker_pid` and sets the card `ready`; boot recovery's `left_alone` covers only `status='running'`, so the dispatcher respawns a second worker beside the wedged one (r2 I7) | §4.4 Change 4 — foreign cards are counted and left `running`, never parked; §3 clause 2 and §5's tripwire follow the same rule |
 | A1 | The provider hangs themselves (3611 s and repeated stream drops against `spark-box:deepseek-flash`) | Deferred: a provider/runtime problem, not a restart-ordering one. The plan bounds its *consequence* for a restart only |
 | A2 | Chat turns wedged in a provider call cannot soft-stop | §5 — same dynamic pause deadline as workers, consumed as a soft stop |
-| **A3** | A single in-flight codex Responses attempt has no lifetime monitor, so only its retry boundary is bounded | §4.2.5 — excluded explicitly; ended by the board budget's straggler park. Adding a per-attempt clock to `codex_runtime.py` is a separate change and is not claimed here |
+| **A3** | A single in-flight codex Responses attempt has no lifetime monitor, so only its retry boundary is bounded | §4.2 item 5 — excluded explicitly; ended by the board budget's straggler park. Adding a per-attempt clock to `codex_runtime.py` is a separate change and is not claimed here |
 
 ## 13. Order of implementation
 
 Four PR-sized steps, each independently testable and each flag-gated:
 
-1. **Reachability** — dynamic pause check in the monitor, `RestartPauseError` at the `_call` retry
-   boundary (and the codex retry boundary), `restart_ordered` publication + request-time re-read,
-   pause-before-publish, sessions budget, deadline-bounded phase honouring, handoff content. (§4.2,
-   §4.3, §4.4.1–3, §5, §6.1, §8)
+1. **Reachability** — dynamic pause check in the monitor taking the `_abandon_error` channel,
+   `RestartPauseError` at the `_call` retry boundary (set-and-return, and the codex retry boundary),
+   `restart_ordered` publication + request-time re-read, pause-before-publish, sessions budget,
+   deadline-bounded phase honouring, handoff content. (§4.2, §4.3, §4.4.1–3, §5, §6.1, §8)
 2. **Admission closure and the journal** — cron and delegation gates (with the in-process scope
-   stated), every-board worker counting and parking, `restart_journal.jsonl` + `restart_id`. (§4.1,
-   §4.4.4, §10) The journal is in this step because §7.2's settlement depends on it.
+   stated), every-board worker counting, owned-only parking with foreign cards left `running`,
+   `restart_journal.jsonl` + `restart_id`. (§4.1, §4.4.4, §10) The journal is in this step because
+   §7.2's settlement depends on it.
 3. **Resume** — handoff rendering + repair, unknown-admission settlement (against `restart_id`),
    durable voice record + boot turn. (§7)
 4. **Default flip + docs** — `restart_ordered` default true, policy-doc correction in
