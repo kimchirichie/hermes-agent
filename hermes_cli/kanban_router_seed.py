@@ -2,8 +2,8 @@
 
 A group cap counts running cards. The sparks are also used by chat sessions and crons, so the
 router's own in-flight count for the model can be higher. The dispatcher starts each group at
-``max(running cards, router count)``; whichever is higher decides. A group with ``per_pair`` is
-the exception: each pair is capped on its own, so its seed is 0.
+``max(running cards, router count)``; whichever is higher decides. A group with ``lanes`` is
+the exception: each lane is limited on its own cards, so its seed is 0.
 
 Fail closed: an unreadable, stale or malformed reading returns None and the caller treats the
 group as full for this tick. Never guess a number.
@@ -34,8 +34,7 @@ def read_router_count(url: str, model: str, *, now: Optional[float] = None) -> O
         with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         groups = body["groups"]
-        # A per-pair group's traffic lands on its two pair aliases as well as the combined one.
-        count = sum(groups.get(m, 0) for m in (model, f"{model}-ab", f"{model}-cd"))
+        count = groups.get(model, 0)
         ts = float(body["ts"])
     except Exception as exc:
         logger.warning("kanban router seed: unreadable (%s)", exc)
@@ -51,8 +50,9 @@ def read_router_count(url: str, model: str, *, now: Optional[float] = None) -> O
 
 
 def read_pair_state(url: Optional[str], *, now: Optional[float] = None) -> Optional[dict]:
-    """``{"ab": {healthy, running, waiting}, "cd": {...}}`` from the router's ``pairs`` block, or None
-    when it is unreadable, stale or malformed (the caller then spawns nothing)."""
+    """``{pair: {healthy, running, waiting}}`` for every key of the router's ``pairs`` block, or
+    None when it is unreadable, stale or malformed (the caller then holds every lane that names a
+    pair). A pair whose numbers are malformed reads as unhealthy."""
     if not url:
         return None
     try:
@@ -62,16 +62,18 @@ def read_pair_state(url: Optional[str], *, now: Optional[float] = None) -> Optio
         if abs((time.time() if now is None else now) - float(body["ts"])) > MAX_AGE_SECONDS:
             return None
         out = {}
-        for pair in ("ab", "cd"):
-            entry = body["pairs"][pair]
+        for pair, entry in body["pairs"].items():
+            if not isinstance(entry, Mapping) or "healthy" not in entry:
+                continue
             healthy = entry["healthy"] is True
             running, waiting = entry.get("running"), entry.get("waiting")
             if healthy and not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (running, waiting)):
                 healthy = False
-            out[pair] = {"healthy": healthy, "running": running if healthy else 0, "waiting": waiting if healthy else 0}
+            out[str(pair)] = {"healthy": healthy, "running": running if healthy else 0,
+                              "waiting": waiting if healthy else 0}
         return out
     except Exception as exc:
-        logger.warning("kanban pair routing: router pair state unreadable (%s)", exc)
+        logger.warning("kanban lanes: router pair state unreadable (%s)", exc)
         return None
 
 
@@ -90,16 +92,14 @@ def group_seeds(group_caps: Optional[Mapping[str, Any]]) -> dict[str, int]:
                 _warned_malformed.add(name)
                 logger.warning("kanban router seed: group %r has router_seed but not {url, model}; ignored", name)
             continue
+        if spec.get("lanes") is not None:
+            # Lanes are judged on their own cards and engine load, so the router total, which also
+            # counts cron calls and every other lane, must not gate this group.
+            seeds[str(name)] = 0
+            continue
         try:
             cap = int(spec.get("max"))
         except (TypeError, ValueError):
-            continue
-        per_pair = spec.get("per_pair")
-        if isinstance(per_pair, int) and not isinstance(per_pair, bool) and per_pair > 0 and spec.get("model"):
-            # Pair routing judges each pair on its own cards and engine load (and holds every card
-            # while the router is unreadable), so the router total, which also counts cron calls
-            # and the other pair, must not block this group.
-            seeds[str(name)] = cap if read_router_count(str(src["url"]), str(src["model"])) is None else 0
             continue
         count = read_router_count(str(src["url"]), str(src["model"]))
         seeds[str(name)] = count if count is not None else cap
