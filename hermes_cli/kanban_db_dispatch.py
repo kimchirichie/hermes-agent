@@ -2030,37 +2030,40 @@ def resolve_per_profile_cap(value: Any) -> Optional[Callable[[str], Optional[int
 URGENT_PRIORITY = 8
 
 
-PAIRS = ("ab", "cd")
-PAIR_PROVIDER = "custom:litellm"
-
-
 class GroupCap(NamedTuple):
     name: str
     model: Optional[str]
     profiles: frozenset
     max: int
-    per_pair: int = 0
+    lanes: Optional[Mapping] = None
     router_url: Optional[str] = None
+    cooldown: Optional[Mapping] = None
+    key_env: Optional[str] = None
+    member_models: frozenset = frozenset()
+    lane_keys: frozenset = frozenset()
 
-    def pair_alias(self, pair: str) -> Optional[str]:
-        return f"{self.model}-{pair}" if self.model else None
 
-    def pair_aliases(self) -> frozenset:
-        return frozenset(f"{self.model}-{p}" for p in PAIRS) if self.model else frozenset()
+_RETIRED_WARNED: set = set()
+
+
+def _warn_retired_once(name: str, spec: Mapping) -> None:
+    if "per_pair" in spec and name not in _RETIRED_WARNED:
+        _RETIRED_WARNED.add(name)
+        _kb._log.warning("kanban group %r: per_pair is retired and ignored; use lanes (max is ignored on a lane group)", name)
 
 
 def normalize_group_caps(raw: Any) -> list[GroupCap]:
     """Parse ``kanban.group_caps`` into :class:`GroupCap` entries.
 
-    Accepts ``{name: {"model": "<model>", "max": N}}``: a card belongs to the group when its
-    effective model (its ``model_override``, else its assignee profile's default model) equals
-    ``model``. ``profiles: [...]`` is the deprecated fallback when no ``model`` is set. Invalid
-    entries are dropped; a group whose ``max`` is below 1 or that names no model and no
-    profile is ignored rather than blocking every spawn.
+    ``{name: {"model": "<model>", "max": N}}``: a card belongs to the group when its effective
+    model (its ``model_override``, else its assignee profile's default model) equals ``model``.
+    ``profiles: [...]`` is the deprecated fallback when no ``model`` is set. Invalid entries are
+    dropped; a group whose ``max`` is below 1 or that names no model and no profile is ignored
+    rather than blocking every spawn.
 
-    ``per_pair: N`` (needs ``model`` and ``router_seed.url``; default off) makes the dispatcher
-    route each card to one Spark pair: it stamps ``<model>-ab`` or ``<model>-cd`` as the card's
-    model override and runs at most N cards per pair. ``max`` stays the total.
+    ``lanes: {<full model name>: {limit, until, then, absorbs, health}}`` (needs ``model``) makes
+    the group a lane group: each lane has its own limit, there is no group ``max`` and a lane
+    absent from the map is 0. See :mod:`hermes_cli.kanban_lanes`. ``per_pair`` is retired.
     """
     out: list[GroupCap] = []
     if not isinstance(raw, Mapping):
@@ -2070,6 +2073,26 @@ def normalize_group_caps(raw: Any) -> list[GroupCap]:
             continue
         model = spec.get("model")
         model = model.strip() if isinstance(model, str) and model.strip() else None
+        seed = spec.get("router_seed")
+        url = seed.get("url") if isinstance(seed, Mapping) and isinstance(seed.get("url"), str) else None
+        lanes = spec.get("lanes")
+        if lanes is not None:
+            _warn_retired_once(name, spec)
+            if not model or not isinstance(lanes, Mapping):
+                _kb._log.error("kanban group %r: lanes needs a model and a mapping; group ignored", name)
+                continue
+            keys = frozenset(str(k).strip() for k in lanes)
+            members = {model}
+            for key, lane_spec in lanes.items():
+                if isinstance(lane_spec, Mapping):
+                    members.update(a for a in (lane_spec.get("absorbs") or []) if isinstance(a, str))
+                    if isinstance(lane_spec.get("health"), Mapping):
+                        members.add(str(key).strip())
+            out.append(GroupCap(str(name), model, frozenset(), 0, lanes, url, spec.get("cooldown"),
+                                spec.get("key_env") if isinstance(spec.get("key_env"), str) else None,
+                                frozenset(members), keys))
+            continue
+        _warn_retired_once(name, spec)
         profiles = spec.get("profiles")
         if isinstance(profiles, str):
             profiles = [p.strip() for p in profiles.split(",")]
@@ -2077,72 +2100,10 @@ def normalize_group_caps(raw: Any) -> list[GroupCap]:
             cap = int(spec.get("max"))
         except (TypeError, ValueError):
             continue
-        members = frozenset(p for p in (profiles or []) if isinstance(p, str) and p)
-        per_pair = spec.get("per_pair")
-        per_pair = per_pair if isinstance(per_pair, int) and not isinstance(per_pair, bool) and per_pair > 0 else 0
-        seed = spec.get("router_seed")
-        url = seed.get("url") if isinstance(seed, Mapping) and isinstance(seed.get("url"), str) else None
-        if cap >= 1 and (model or members):
-            out.append(GroupCap(str(name), model, members, cap, per_pair if model and url else 0, url))
+        members_p = frozenset(p for p in (profiles or []) if isinstance(p, str) and p)
+        if cap >= 1 and (model or members_p):
+            out.append(GroupCap(str(name), model, members_p, cap, None, url))
     return out
-
-
-_pair_rr = [0]
-
-
-class _PairRouting:
-    """One tick's view of a per-pair group: engine load and healthy pairs from the router, plus the
-    cards already on each pair (stamped aliases, across boards) and the ones this tick adds."""
-
-    def __init__(self, load: Optional[dict], cards: dict) -> None:
-        self.load = load
-        self.cards = cards
-
-    @classmethod
-    def build(cls, group: GroupCap, combined: dict, defaults: Optional[dict] = None) -> _PairRouting:
-        from hermes_cli.kanban_router_seed import read_pair_state
-
-        cards = {p: 0 for p in PAIRS}
-        defaults = defaults if defaults is not None else {}
-        for (who, model), n in combined.items():
-            for p in PAIRS:
-                if model == group.pair_alias(p):
-                    cards[p] += n
-            # An unstamped card on the combined alias lands on spark-a, so it uses one of ab's slots.
-            if model not in group.pair_aliases() and _in_group(group, who, model, defaults):
-                cards["ab"] += n
-        return cls(read_pair_state(group.router_url), cards)
-
-    def pick(self, group: GroupCap) -> Optional[str]:
-        """The alias for the next unstamped card: the healthy pair with the lower engine queue
-        (running + waiting, plus this tick's own picks), round-robin on a tie. None when no healthy
-        pair has room, which holds the card for the next tick."""
-        if not self.load:
-            return None
-        open_pairs = [p for p in PAIRS if self.load.get(p, {}).get("healthy") and self.cards[p] < group.per_pair]
-        if not open_pairs:
-            return None
-        score = {p: self.load[p]["running"] + self.load[p]["waiting"] for p in open_pairs}
-        best = min(score.values())
-        tied = [p for p in open_pairs if score[p] == best]
-        chosen = tied[_pair_rr[0] % len(tied)]
-        _pair_rr[0] += 1
-        return group.pair_alias(chosen)
-
-    def admits_stamped(self, group: GroupCap, alias: str) -> bool:
-        """A card a human or GM already stamped with a pair alias stays on it; it waits while that
-        pair is down or at its cap."""
-        for p in PAIRS:
-            if alias == group.pair_alias(p):
-                return bool((self.load or {}).get(p, {}).get("healthy")) and self.cards[p] < group.per_pair
-        return True
-
-    def count(self, group: GroupCap, alias: Optional[str]) -> None:
-        for p in PAIRS:
-            if alias == group.pair_alias(p):
-                self.cards[p] += 1
-                if self.load and p in self.load:
-                    self.load[p]["waiting"] += 1
 
 
 def _profile_default_model(profile: str) -> Optional[str]:
@@ -2162,10 +2123,19 @@ def _profile_default_model(profile: str) -> Optional[str]:
 def _in_group(group: GroupCap, assignee: str, model_override: Optional[str], defaults: dict) -> bool:
     if group.model is None:
         return assignee in group.profiles
-    if not model_override and assignee not in defaults:
+    if group.lanes is not None:
+        # A lane-key stamp alone does not make a card a member: a non-group card pinned to the
+        # cloud lane's model is not governed (or cleared) here. Spark lanes (health signal) and
+        # absorbed aliases are group-only models, so a stamp on them is membership enough.
+        if model_override and model_override in group.member_models:
+            return True
+        if model_override and model_override not in group.lane_keys:
+            return False
+    elif model_override:
+        return model_override == group.model
+    if assignee not in defaults:
         defaults[assignee] = _profile_default_model(assignee)
-    effective = model_override or defaults[assignee]
-    return effective == group.model or effective in group.pair_aliases()
+    return defaults[assignee] == group.model
 
 
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
@@ -2263,6 +2233,75 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
+_LANE_LOG: dict = {}
+
+
+def _build_lane_routing(conn, group: GroupCap, combined: dict, model_defaults: dict, board: Optional[str],
+                        dry_run: bool):
+    """This tick's lanes for ``group``: evaluate each lane (spec, validator, health, cooldown),
+    count the cards on it, and clear the stamp of unclaimed member cards on a zero lane. A lane
+    that cannot be trusted right now is ``held``: it admits nothing, clears nothing and opens no
+    spill. Running cards are never touched."""
+    from hermes_cli import kanban_lanes as kl
+    from hermes_cli import kanban_lane_routing as klr
+    from hermes_cli.kanban_router_seed import read_pair_state
+
+    now_dt = kl.now_utc()
+    now_ts = now_dt.timestamp()
+    pairs = read_pair_state(group.router_url) if any(
+        isinstance(v, Mapping) and isinstance(v.get("health"), Mapping) for v in group.lanes.values()) else {}
+    cfg = kl.parse_cooldown(group.cooldown)
+    with kl.state_txn() as state:
+        gstate = state.setdefault("groups", {}).setdefault(kl.group_key(group.name), {})
+        lanes = kl.parse_lanes(group.name, group.lanes, gstate, now_ts)
+        plain = [m for m, lane in lanes.items() if lane.pair is None and not lane.held]
+        cooling: dict = {}
+        if plain:
+            since = now_ts - (cfg["window_minutes"] + cfg["minutes"]) * 60
+            rows = kl.lane_failure_rows(conn, plain, since)
+            for rows_conn in _for_other_boards(board, lambda c: kl.lane_failure_rows(c, plain, since)):
+                rows += rows_conn
+            for m in plain:
+                cooling[m] = kl.update_cooldown(gstate, m, [r[1:] for r in rows if r[0] == m], cfg, now_ts)
+        held_ages = {m: kl.held_age(gstate, m, now_ts) for m, lane in lanes.items() if lane.held}
+    refused = klr.router_lacks_models(group.router_url, group.key_env or klr.DEFAULT_KEY_ENV, list(lanes))
+    routing = klr.LaneRouting.build(group.name, group.model, lanes, now_dt, pairs=pairs, cooling=cooling,
+                                    refused=refused, held_ages=held_ages)
+    profile_cache: dict = {}
+    routing.lacks = lambda assignee, model: klr.profile_lacks_model(assignee, model, cache=profile_cache)
+    # Every lane the router knows this tick (a lane that left the config stays as a zero lane)
+    # is a lane key; spark lanes (health signal) and absorbed aliases are group-only models.
+    group = group._replace(
+        lane_keys=frozenset(routing.views),
+        member_models=frozenset({group.model, *routing._absorbed, *(m for m, v in routing.views.items() if v.lane.pair)}))
+    for (who, model), n in combined.items():
+        if _in_group(group, who, model, model_defaults):
+            for _ in range(n):
+                routing.count(model)
+    if not dry_run:
+        for model in routing.zero_lanes():
+            rows = conn.execute(
+                "SELECT id, assignee FROM tasks WHERE model_override = ? AND status IN ('ready','review') "
+                "AND claim_lock IS NULL", (model,)).fetchall()
+            cleared = 0
+            for row in rows:
+                if row["assignee"] and _in_group(group, row["assignee"], model, model_defaults):
+                    cleared += _kb.set_lane_stamp_if_open(
+                        conn, row["id"], None, None, expect=model, reason=f"lane_zero:{routing.views[model].reason}")
+            if cleared:
+                _kb._log.info("kanban lanes: %s at limit 0 (%s): cleared the stamp on %d unclaimed card(s) so they re-pick",
+                              model, routing.views[model].reason, cleared)
+    lines = routing.report_lines(now_dt)
+    key = (group.name,)
+    text = "\n".join(lines)
+    last = _LANE_LOG.get(key)
+    if last is None or last[0] != text or time.monotonic() - last[1] > 300:
+        _LANE_LOG[key] = (text, time.monotonic())
+        for line in lines:
+            _kb._log.info("kanban lanes [%s]: %s", group.name, line)
+    return routing, group
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2281,7 +2320,7 @@ def _dispatch_lane_task(
     group_running: Optional[dict] = None,
     group_cards_running: Optional[dict] = None,
     group_seed: Optional[dict] = None,
-    pair_routing: Optional[dict] = None,
+    lane_routing: Optional[dict] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -2319,6 +2358,8 @@ def _dispatch_lane_task(
     for group in (groups or ()):
         if not _in_group(group, assignee, row["model_override"], model_defaults):
             continue
+        if group.lanes is not None:
+            continue
         gname, gcap = group.name, group.max
         used = (group_running or {}).get(gname, 0)
         if (group_cards_running or {}).get(gname) is not None and _row_priority(row) >= URGENT_PRIORITY:
@@ -2328,17 +2369,20 @@ def _dispatch_lane_task(
             return False
     stamp: Optional[tuple] = None
     for group in (groups or ()):
-        routing = (pair_routing or {}).get(group.name)
+        routing = (lane_routing or {}).get(group.name)
         if routing is None or not _in_group(group, assignee, row["model_override"], model_defaults):
             continue
-        if row["model_override"]:
-            ok = routing.admits_stamped(group, row["model_override"])
+        stamped = row["model_override"]
+        if stamped and stamped not in routing.views:
+            continue  # a human pin on the combined alias or another model is left alone
+        if stamped:
+            ok = routing.admits_stamped(assignee, stamped, routing.lacks)
         else:
-            alias = routing.pick(group)
+            alias = routing.pick(assignee, routing.lacks)
             ok = alias is not None
             stamp = (group, routing, alias)
         if not ok:
-            result.skipped_per_profile_capped.append((task_id, assignee, (group_running or {}).get(group.name, 0)))
+            result.skipped_per_profile_capped.append((task_id, assignee, routing.views[stamped].cards if stamped else 0))
             return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
@@ -2368,9 +2412,9 @@ def _dispatch_lane_task(
                     group_cards_running[gname] += 1
                 if group_seed is not None and gname in group_seed:
                     group_seed[gname] += 1
-                routing = (pair_routing or {}).get(gname)
+                routing = (lane_routing or {}).get(gname)
                 if routing is not None:
-                    routing.count(group, model_override)
+                    routing.count(model_override)
 
     effective_override = row["model_override"]
     if stamp is not None:
@@ -2382,7 +2426,9 @@ def _dispatch_lane_task(
     if stamp is not None:
         # Stamped before the claim, so the worker run resolves the pair alias; a lost claim
         # leaves a stamp that only pins the card to a pair, which is what stickiness wants.
-        _kb.set_model_override(conn, task_id, stamp[2], PAIR_PROVIDER)
+        if not _kb.set_lane_stamp_if_open(conn, task_id, stamp[2], stamp[1].views[stamp[2]].lane.provider,
+                                          expect=None, reason="lane_pick"):
+            return False  # lost to a claim or a human edit: never fall through to an unstamped run
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
     claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
     if claimed is None:
@@ -2653,6 +2699,26 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    groups = normalize_group_caps(group_caps)
+    group_running: dict[str, int] = {}
+    group_cards_running: dict[str, int] = {}
+    lane_routing: dict[str, Any] = {}
+    if groups:
+        combined = running_by_assignee_model(conn)
+        for key, n in running_by_assignee_model_other_boards(board).items():
+            combined[key] = combined.get(key, 0) + n
+        model_defaults: dict = {}
+        for group in list(groups):
+            if group.lanes is not None:
+                routing, member_group = _build_lane_routing(conn, group, combined, model_defaults, board, dry_run)
+                groups[groups.index(group)] = member_group
+                lane_routing[group.name] = routing
+                group_cards_running[group.name] = group_running[group.name] = 0
+                continue
+            group_cards_running[group.name] = sum(
+                n for (who, model), n in combined.items() if _in_group(group, who, model, model_defaults)
+            )
+            group_running[group.name] = max(group_cards_running[group.name], int((group_seed or {}).get(group.name, 0)))
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
@@ -2676,24 +2742,6 @@ def _dispatch_once_locked(
         per_profile_running = running_by_assignee(conn)
         for name, n in running_by_assignee_other_boards(board).items():
             per_profile_running[name] = per_profile_running.get(name, 0) + n
-    # Shared group caps: members of a group (e.g. every profile that talks to
-    # the same local model server) share ONE budget across all boards.
-    groups = normalize_group_caps(group_caps)
-    group_running: dict[str, int] = {}
-    group_cards_running: dict[str, int] = {}
-    pair_routing: dict[str, _PairRouting] = {}
-    if groups:
-        combined = running_by_assignee_model(conn)
-        for key, n in running_by_assignee_model_other_boards(board).items():
-            combined[key] = combined.get(key, 0) + n
-        model_defaults: dict = {}
-        for group in groups:
-            group_cards_running[group.name] = sum(
-                n for (who, model), n in combined.items() if _in_group(group, who, model, model_defaults)
-            )
-            group_running[group.name] = max(group_cards_running[group.name], int((group_seed or {}).get(group.name, 0)))
-            if group.per_pair:
-                pair_routing[group.name] = _PairRouting.build(group, combined, model_defaults)
     # Review-lane reservation: the ready loop runs first and would otherwise
     # consume the ENTIRE shared budget, starving reviews under a sustained ready
     # backlog. When spawnable review work exists and there is any budget, hold
@@ -2709,7 +2757,7 @@ def _dispatch_once_locked(
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
         groups=groups, group_running=group_running, group_cards_running=group_cards_running,
-        group_seed=group_seed, pair_routing=pair_routing,
+        group_seed=group_seed, lane_routing=lane_routing,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0

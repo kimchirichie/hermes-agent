@@ -1533,6 +1533,28 @@ def _set_task_override(
     return True
 
 
+def set_lane_stamp_if_open(
+    conn: sqlite3.Connection, task_id: str, model: Optional[str], provider: Optional[str], *,
+    expect: Optional[str] = None, reason: str = "lane_stamp",
+) -> bool:
+    """Stamp (``model`` set) or clear (``model`` None) a card's model/provider override ONLY while
+    the card is unclaimed (``ready`` or ``review``) and still carries ``expect`` (None = no stamp
+    yet), so a concurrent claim, human edit or another dispatcher is never overwritten. Records
+    ``model_override_set`` only when a row changed; a second identical call is a no-op (False)."""
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ? "
+            "AND status IN ('ready','review') AND claim_lock IS NULL AND model_override IS ?",
+            (model, provider if model else None, task_id, expect),
+        )
+        if cur.rowcount != 1:
+            return False
+        _append_event(conn, task_id, "model_override_set",
+                      {"model": model, "provider": provider if model else None, "reason": reason, "was": expect})
+    notify_task_updated(conn, task_id, ("model_override", "provider_override"))
+    return True
+
+
 def set_reasoning_effort(conn: sqlite3.Connection, task_id: str, effort: Optional[str]) -> bool:
     """Set (empty clears; ``"none"`` pins thinking OFF) the per-task reasoning
     effort. Independent of the model override so clearing one never resets the

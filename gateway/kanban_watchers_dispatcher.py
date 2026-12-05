@@ -249,8 +249,8 @@ class _KanbanDispatcher:
         self._refresh_group_caps()
 
     def _refresh_group_caps(self) -> None:
-        """Re-read ``kanban.group_caps`` from the root home so ``per_pair`` and the group max apply on
-        the next tick. An unreadable root section keeps the caps in force (never drops them)."""
+        """Re-read ``kanban.group_caps`` from the root home so lane limits, transitions and the group
+        max apply on the next tick. An unreadable root section keeps the caps in force (never drops them)."""
         from hermes_cli.kanban_fleet_caps import fleet_caps
         _per_profile, caps = fleet_caps()
         if caps is not None and caps != self.settings.group_caps:
