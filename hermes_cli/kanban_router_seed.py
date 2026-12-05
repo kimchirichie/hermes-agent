@@ -32,7 +32,9 @@ def read_router_count(url: str, model: str, *, now: Optional[float] = None) -> O
         req = urllib.request.Request(url, headers={"User-Agent": "kanban-router-seed/1.0"})
         with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-        count = body["groups"].get(model, 0)
+        groups = body["groups"]
+        # A per-pair group's traffic lands on its two pair aliases as well as the combined one.
+        count = sum(groups.get(m, 0) for m in (model, f"{model}-ab", f"{model}-cd"))
         ts = float(body["ts"])
     except Exception as exc:
         logger.warning("kanban router seed: unreadable (%s)", exc)
@@ -45,6 +47,31 @@ def read_router_count(url: str, model: str, *, now: Optional[float] = None) -> O
         logger.warning("kanban router seed: reading is %.0fs off", age)
         return None
     return count
+
+
+def read_pair_state(url: Optional[str], *, now: Optional[float] = None) -> Optional[dict]:
+    """``{"ab": {healthy, running, waiting}, "cd": {...}}`` from the router's ``pairs`` block, or None
+    when it is unreadable, stale or malformed (the caller then spawns nothing)."""
+    if not url:
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "kanban-router-seed/1.0"})
+        with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        if abs((time.time() if now is None else now) - float(body["ts"])) > MAX_AGE_SECONDS:
+            return None
+        out = {}
+        for pair in ("ab", "cd"):
+            entry = body["pairs"][pair]
+            healthy = entry["healthy"] is True
+            running, waiting = entry.get("running"), entry.get("waiting")
+            if healthy and not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (running, waiting)):
+                healthy = False
+            out[pair] = {"healthy": healthy, "running": running if healthy else 0, "waiting": waiting if healthy else 0}
+        return out
+    except Exception as exc:
+        logger.warning("kanban pair routing: router pair state unreadable (%s)", exc)
+        return None
 
 
 def group_seeds(group_caps: Optional[Mapping[str, Any]]) -> dict[str, int]:

@@ -2030,11 +2030,23 @@ def resolve_per_profile_cap(value: Any) -> Optional[Callable[[str], Optional[int
 URGENT_PRIORITY = 8
 
 
+PAIRS = ("ab", "cd")
+PAIR_PROVIDER = "custom:litellm"
+
+
 class GroupCap(NamedTuple):
     name: str
     model: Optional[str]
     profiles: frozenset
     max: int
+    per_pair: int = 0
+    router_url: Optional[str] = None
+
+    def pair_alias(self, pair: str) -> Optional[str]:
+        return f"{self.model}-{pair}" if self.model else None
+
+    def pair_aliases(self) -> frozenset:
+        return frozenset(f"{self.model}-{p}" for p in PAIRS) if self.model else frozenset()
 
 
 def normalize_group_caps(raw: Any) -> list[GroupCap]:
@@ -2045,6 +2057,10 @@ def normalize_group_caps(raw: Any) -> list[GroupCap]:
     ``model``. ``profiles: [...]`` is the deprecated fallback when no ``model`` is set. Invalid
     entries are dropped; a group whose ``max`` is below 1 or that names no model and no
     profile is ignored rather than blocking every spawn.
+
+    ``per_pair: N`` (needs ``model`` and ``router_seed.url``; default off) makes the dispatcher
+    route each card to one Spark pair: it stamps ``<model>-ab`` or ``<model>-cd`` as the card's
+    model override and runs at most N cards per pair. ``max`` stays the total.
     """
     out: list[GroupCap] = []
     if not isinstance(raw, Mapping):
@@ -2062,9 +2078,67 @@ def normalize_group_caps(raw: Any) -> list[GroupCap]:
         except (TypeError, ValueError):
             continue
         members = frozenset(p for p in (profiles or []) if isinstance(p, str) and p)
+        per_pair = spec.get("per_pair")
+        per_pair = per_pair if isinstance(per_pair, int) and not isinstance(per_pair, bool) and per_pair > 0 else 0
+        seed = spec.get("router_seed")
+        url = seed.get("url") if isinstance(seed, Mapping) and isinstance(seed.get("url"), str) else None
         if cap >= 1 and (model or members):
-            out.append(GroupCap(str(name), model, members, cap))
+            out.append(GroupCap(str(name), model, members, cap, per_pair if model and url else 0, url))
     return out
+
+
+_pair_rr = [0]
+
+
+class _PairRouting:
+    """One tick's view of a per-pair group: engine load and healthy pairs from the router, plus the
+    cards already on each pair (stamped aliases, across boards) and the ones this tick adds."""
+
+    def __init__(self, load: Optional[dict], cards: dict) -> None:
+        self.load = load
+        self.cards = cards
+
+    @classmethod
+    def build(cls, group: GroupCap, combined: dict) -> _PairRouting:
+        from hermes_cli.kanban_router_seed import read_pair_state
+
+        cards = {p: 0 for p in PAIRS}
+        for (_who, model), n in combined.items():
+            for p in PAIRS:
+                if model == group.pair_alias(p):
+                    cards[p] += n
+        return cls(read_pair_state(group.router_url), cards)
+
+    def pick(self, group: GroupCap) -> Optional[str]:
+        """The alias for the next unstamped card: the healthy pair with the lower engine queue
+        (running + waiting, plus this tick's own picks), round-robin on a tie. None when no healthy
+        pair has room, which holds the card for the next tick."""
+        if not self.load:
+            return None
+        open_pairs = [p for p in PAIRS if self.load.get(p, {}).get("healthy") and self.cards[p] < group.per_pair]
+        if not open_pairs:
+            return None
+        score = {p: self.load[p]["running"] + self.load[p]["waiting"] for p in open_pairs}
+        best = min(score.values())
+        tied = [p for p in open_pairs if score[p] == best]
+        chosen = tied[_pair_rr[0] % len(tied)]
+        _pair_rr[0] += 1
+        return group.pair_alias(chosen)
+
+    def admits_stamped(self, group: GroupCap, alias: str) -> bool:
+        """A card a human or GM already stamped with a pair alias stays on it; it waits while that
+        pair is down or at its cap."""
+        for p in PAIRS:
+            if alias == group.pair_alias(p):
+                return bool((self.load or {}).get(p, {}).get("healthy")) and self.cards[p] < group.per_pair
+        return True
+
+    def count(self, group: GroupCap, alias: Optional[str]) -> None:
+        for p in PAIRS:
+            if alias == group.pair_alias(p):
+                self.cards[p] += 1
+                if self.load and p in self.load:
+                    self.load[p]["waiting"] += 1
 
 
 def _profile_default_model(profile: str) -> Optional[str]:
@@ -2086,7 +2160,8 @@ def _in_group(group: GroupCap, assignee: str, model_override: Optional[str], def
         return assignee in group.profiles
     if not model_override and assignee not in defaults:
         defaults[assignee] = _profile_default_model(assignee)
-    return (model_override or defaults[assignee]) == group.model
+    effective = model_override or defaults[assignee]
+    return effective == group.model or effective in group.pair_aliases()
 
 
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
@@ -2202,6 +2277,7 @@ def _dispatch_lane_task(
     group_running: Optional[dict] = None,
     group_cards_running: Optional[dict] = None,
     group_seed: Optional[dict] = None,
+    pair_routing: Optional[dict] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -2246,6 +2322,20 @@ def _dispatch_lane_task(
         if used >= gcap:
             result.skipped_per_profile_capped.append((task_id, assignee, used))
             return False
+    stamp: Optional[tuple] = None
+    for group in (groups or ()):
+        routing = (pair_routing or {}).get(group.name)
+        if routing is None or not _in_group(group, assignee, row["model_override"], model_defaults):
+            continue
+        if row["model_override"]:
+            ok = routing.admits_stamped(group, row["model_override"])
+        else:
+            alias = routing.pick(group)
+            ok = alias is not None
+            stamp = (group, routing, alias)
+        if not ok:
+            result.skipped_per_profile_capped.append((task_id, assignee, (group_running or {}).get(group.name, 0)))
+            return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
@@ -2274,11 +2364,21 @@ def _dispatch_lane_task(
                     group_cards_running[gname] += 1
                 if group_seed is not None and gname in group_seed:
                     group_seed[gname] += 1
+                routing = (pair_routing or {}).get(gname)
+                if routing is not None:
+                    routing.count(group, model_override)
 
+    effective_override = row["model_override"]
+    if stamp is not None:
+        effective_override = stamp[2]
     if dry_run:
         result.spawned.append((task_id, assignee, ""))
-        _count_spawn(assignee, row["model_override"])
+        _count_spawn(assignee, effective_override)
         return True
+    if stamp is not None:
+        # Stamped before the claim, so the worker run resolves the pair alias; a lost claim
+        # leaves a stamp that only pins the card to a pair, which is what stickiness wants.
+        _kb.set_model_override(conn, task_id, stamp[2], PAIR_PROVIDER)
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
     claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
     if claimed is None:
@@ -2577,6 +2677,7 @@ def _dispatch_once_locked(
     groups = normalize_group_caps(group_caps)
     group_running: dict[str, int] = {}
     group_cards_running: dict[str, int] = {}
+    pair_routing: dict[str, _PairRouting] = {}
     if groups:
         combined = running_by_assignee_model(conn)
         for key, n in running_by_assignee_model_other_boards(board).items():
@@ -2587,6 +2688,8 @@ def _dispatch_once_locked(
                 n for (who, model), n in combined.items() if _in_group(group, who, model, model_defaults)
             )
             group_running[group.name] = max(group_cards_running[group.name], int((group_seed or {}).get(group.name, 0)))
+            if group.per_pair:
+                pair_routing[group.name] = _PairRouting.build(group, combined)
     # Review-lane reservation: the ready loop runs first and would otherwise
     # consume the ENTIRE shared budget, starving reviews under a sustained ready
     # backlog. When spawnable review work exists and there is any budget, hold
@@ -2602,7 +2705,7 @@ def _dispatch_once_locked(
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
         groups=groups, group_running=group_running, group_cards_running=group_cards_running,
-        group_seed=group_seed,
+        group_seed=group_seed, pair_routing=pair_routing,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0

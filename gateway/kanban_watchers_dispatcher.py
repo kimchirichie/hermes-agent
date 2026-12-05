@@ -246,6 +246,17 @@ class _KanbanDispatcher:
                 logger.info("kanban dispatcher: %s %s -> %s (config changed; applies without a restart)",
                             key, old, value)
                 setattr(self.settings, key, value)
+        self._refresh_group_caps()
+
+    def _refresh_group_caps(self) -> None:
+        """Re-read ``kanban.group_caps`` from the root home so ``per_pair`` and the group max apply on
+        the next tick. An unreadable root section keeps the caps in force (never drops them)."""
+        from hermes_cli.kanban_fleet_caps import fleet_caps
+        _per_profile, caps = fleet_caps()
+        if caps is not None and caps != self.settings.group_caps:
+            logger.info("kanban dispatcher: group_caps %s -> %s (config changed; applies without a restart)",
+                        self.settings.group_caps, caps)
+            self.settings.group_caps = caps
 
     def _board_slugs(self) -> list:
         return _board_slugs(self.kb)
