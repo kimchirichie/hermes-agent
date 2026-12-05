@@ -195,3 +195,39 @@ def test_running_pair_cards_count_in_the_group_total(run):
         _mark_running(run.kb, run.kbc, "default", ids[0])
     res, ids = run(2, caps=_caps(per_pair=4))
     assert res.spawned == []
+
+
+def test_unstamped_combined_card_uses_one_of_abs_slots(run):
+    _res, ids = run(1, model_override=MODEL)
+    _mark_running(run.kb, run.kbc, "default", ids[0])
+    _res, ids2 = run(6)
+    stamps = [run.stamped()[i] for i in ids2]
+    assert stamps.count(AB) == 2 and stamps.count(CD) == 3
+
+
+def test_default_model_card_without_a_stamp_counts_against_ab(run):
+    _res, ids = run(1)
+    with run.kbc.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET model_override = NULL, status = 'running' WHERE id = ?", (ids[0],))
+    _res, ids2 = run(6)
+    stamps = [run.stamped()[i] for i in ids2]
+    assert stamps.count(AB) == 2 and stamps.count(CD) == 3
+
+
+def test_cd_fills_to_three_when_router_total_is_high(run, monkeypatch):
+    monkeypatch.setattr(rs, "read_router_count", lambda url, model, **k: 8)
+    seed = rs.group_seeds(_caps())
+    assert seed == {"spark": 0}
+    run.state["v"] = _state(ab=(False, 0, 0))
+    res, ids = run(5)
+    assert len(res.spawned) == 3 and [run.stamped()[i] for i in ids].count(CD) == 3
+
+
+def test_unreadable_router_still_seeds_a_per_pair_group_full(monkeypatch):
+    monkeypatch.setattr(rs, "read_router_count", lambda url, model, **k: None)
+    assert rs.group_seeds(_caps()) == {"spark": 6}
+
+
+def test_no_per_pair_keeps_the_router_total(monkeypatch):
+    monkeypatch.setattr(rs, "read_router_count", lambda url, model, **k: 5)
+    assert rs.group_seeds(_caps(per_pair=None)) == {"spark": 5}

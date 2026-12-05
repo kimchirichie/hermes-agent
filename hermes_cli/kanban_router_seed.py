@@ -2,7 +2,8 @@
 
 A group cap counts running cards. The sparks are also used by chat sessions and crons, so the
 router's own in-flight count for the model can be higher. The dispatcher starts each group at
-``max(running cards, router count)``; whichever is higher decides.
+``max(running cards, router count)``; whichever is higher decides. A group with ``per_pair`` is
+the exception: each pair is capped on its own, so its seed is 0.
 
 Fail closed: an unreadable, stale or malformed reading returns None and the caller treats the
 group as full for this tick. Never guess a number.
@@ -92,6 +93,13 @@ def group_seeds(group_caps: Optional[Mapping[str, Any]]) -> dict[str, int]:
         try:
             cap = int(spec.get("max"))
         except (TypeError, ValueError):
+            continue
+        per_pair = spec.get("per_pair")
+        if isinstance(per_pair, int) and not isinstance(per_pair, bool) and per_pair > 0 and spec.get("model"):
+            # Pair routing judges each pair on its own cards and engine load (and holds every card
+            # while the router is unreadable), so the router total, which also counts cron calls
+            # and the other pair, must not block this group.
+            seeds[str(name)] = cap if read_router_count(str(src["url"]), str(src["model"])) is None else 0
             continue
         count = read_router_count(str(src["url"]), str(src["model"]))
         seeds[str(name)] = count if count is not None else cap

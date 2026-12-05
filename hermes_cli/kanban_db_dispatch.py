@@ -2099,14 +2099,18 @@ class _PairRouting:
         self.cards = cards
 
     @classmethod
-    def build(cls, group: GroupCap, combined: dict) -> _PairRouting:
+    def build(cls, group: GroupCap, combined: dict, defaults: Optional[dict] = None) -> _PairRouting:
         from hermes_cli.kanban_router_seed import read_pair_state
 
         cards = {p: 0 for p in PAIRS}
-        for (_who, model), n in combined.items():
+        defaults = defaults if defaults is not None else {}
+        for (who, model), n in combined.items():
             for p in PAIRS:
                 if model == group.pair_alias(p):
                     cards[p] += n
+            # An unstamped card on the combined alias lands on spark-a, so it uses one of ab's slots.
+            if model not in group.pair_aliases() and _in_group(group, who, model, defaults):
+                cards["ab"] += n
         return cls(read_pair_state(group.router_url), cards)
 
     def pick(self, group: GroupCap) -> Optional[str]:
@@ -2689,7 +2693,7 @@ def _dispatch_once_locked(
             )
             group_running[group.name] = max(group_cards_running[group.name], int((group_seed or {}).get(group.name, 0)))
             if group.per_pair:
-                pair_routing[group.name] = _PairRouting.build(group, combined)
+                pair_routing[group.name] = _PairRouting.build(group, combined, model_defaults)
     # Review-lane reservation: the ready loop runs first and would otherwise
     # consume the ENTIRE shared budget, starving reviews under a sustained ready
     # backlog. When spawnable review work exists and there is any budget, hold
