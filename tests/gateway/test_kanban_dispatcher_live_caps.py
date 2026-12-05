@@ -174,3 +174,20 @@ def test_a_per_profile_cap_map_is_a_valid_live_cap_and_a_bad_entry_keeps_the_old
     _write(cfg_path, "kanban:\n  max_in_progress: 3\n  max_in_progress_per_profile:\n    oap-research: zero\n")
     dispatcher.refresh_caps(load_config)
     assert settings.max_in_progress_per_profile == {"oap-research": 1}
+
+
+def test_group_caps_per_pair_is_re_read_without_a_restart(tmp_path, monkeypatch):
+    base = "kanban:\n  group_caps:\n    spark:\n      model: m\n      max: 6\n      router_seed: {url: http://x, model: m}\n"
+    cfg_path = _home(tmp_path, monkeypatch, base)
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: cfg_path.parent)
+    settings = kwd._resolve_dispatcher_settings(load_config().get("kanban", {}), kb)
+    dispatcher = kwd._KanbanDispatcher(MagicMock(), settings)
+    assert "per_pair" not in settings.group_caps["spark"]
+
+    _write(cfg_path, base + "      per_pair: 3\n")
+    dispatcher.refresh_caps(load_config)
+    assert settings.group_caps["spark"]["per_pair"] == 3 and settings.group_caps["spark"]["max"] == 6
+
+    _write(cfg_path, "")
+    dispatcher.refresh_caps(load_config)
+    assert settings.group_caps["spark"]["per_pair"] == 3
