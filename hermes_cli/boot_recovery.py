@@ -32,6 +32,10 @@ from typing import Any, Iterable, Optional
 SKIP_BOARD_RE = re.compile(r"proof|prioprobe|standuptest|^_|^scratch", re.IGNORECASE)
 STALE_NOTE_RE = re.compile(r"rate-limited \(quota wall\)", re.IGNORECASE)
 CRON_SHUTDOWN_RE = re.compile(r"interrupted|gateway shutdown|killed the job's tool subprocess", re.IGNORECASE)
+# Ordered restarts (§6.3, r1 I5) match the shutdown-specific strings only: a bare ``interrupted``
+# can be a partial outward send that was cut after delivery, and refiring it would deliver twice.
+# Kept separate from ``CRON_SHUTDOWN_RE`` so the flag-off scan stays byte-for-byte today's.
+CRON_SHUTDOWN_NARROW_RE = re.compile(r"gateway shutdown|killed the job's tool subprocess", re.IGNORECASE)
 CRON_CAPACITY_RE = re.compile(r"\b(?:429|502|503|524)\b|peer closed|rate[\s_-]?limit|overloaded", re.IGNORECASE)
 AUTO_RESUME_REASONS = frozenset({"restart_timeout", "shutdown_timeout", "restart_interrupted"})
 RESTART_RUN_OUTCOMES = frozenset({"interrupted", "rate_limited", "crashed"})
@@ -259,8 +263,15 @@ def scan_sessions(root: Path, now: float, previous_ids: set[str]) -> dict[str, A
     return result
 
 
-def scan_cron(root: Path, since: int) -> list[dict[str, str]]:
-    """Jobs whose last run died to the shutdown. Capacity failures (429, 524, peer closed) are not casualties."""
+def scan_cron(root: Path, since: int, *, ordered: bool = False) -> list[dict[str, str]]:
+    """Jobs whose last run died to the shutdown. Capacity failures (429, 524, peer closed) are not casualties.
+
+    ``ordered`` (``agent.restart_ordered``) narrows the match to the shutdown-specific strings only
+    (§6.3, r1 I5): a bare ``interrupted`` no longer qualifies, because it can be a partial outward
+    send whose delivery evidence must decide the refire (``restart_resume.refire_cron_casualties``).
+    Flag off keeps today's scan byte-for-byte.
+    """
+    pattern = CRON_SHUTDOWN_NARROW_RE if ordered else CRON_SHUTDOWN_RE
     paths = {p.resolve(): p for p in [root / "cron" / "jobs.json", *sorted((root / "profiles").glob("*/cron/jobs.json"))]
              if p.is_file()}
     casualties: list[dict[str, str]] = []
@@ -273,7 +284,7 @@ def scan_cron(root: Path, since: int) -> list[dict[str, str]]:
         profile = path.parent.parent.name if path.parent.parent != root else "default"
         for job in jobs if isinstance(jobs, list) else ():
             err = str(job.get("last_error") or "")
-            if job.get("last_status") != "error" or not CRON_SHUTDOWN_RE.search(err) or CRON_CAPACITY_RE.search(err):
+            if job.get("last_status") != "error" or not pattern.search(err) or CRON_CAPACITY_RE.search(err):
                 continue
             try:
                 ran = datetime.fromisoformat(str(job.get("last_run_at"))).timestamp()

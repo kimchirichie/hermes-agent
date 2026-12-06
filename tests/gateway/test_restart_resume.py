@@ -38,6 +38,115 @@ def _casualty(profile, job_id):
     return {"profile": profile, "job_id": job_id, "name": job_id, "last_run_at": datetime.now().astimezone().isoformat()}
 
 
+# ── §6.3 / r1 I5: refire respects delivery evidence, and a bare `interrupted` is not a match ──
+
+def _delivered_job(root, job_id, *, unverified=None, delivery_error=None, deliver="telegram:42"):
+    home = root / "cron"
+    home.mkdir(parents=True, exist_ok=True)
+    path = home / "jobs.json"
+    jobs = json.loads(path.read_text())["jobs"] if path.exists() else []
+    jobs.append({
+        "id": job_id, "name": job_id, "enabled": True, "state": "scheduled",
+        "schedule": {"kind": "interval", "minutes": 600},
+        "next_run_at": (datetime.now().astimezone() + timedelta(hours=5)).isoformat(),
+        "prompt": "x", "deliver": deliver,
+        "last_delivery_unverified": unverified, "last_delivery_error": delivery_error,
+    })
+    path.write_text(json.dumps({"jobs": jobs}))
+
+
+def _attempting_ledger(root, session_key):
+    """A delivery_obligations row left mid-send to *session_key* (the platform MAY have it)."""
+    import sqlite3
+
+    conn = sqlite3.connect(root / "state.db")
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS delivery_obligations (obligation_id TEXT PRIMARY KEY, "
+            "session_key TEXT, platform TEXT, chat_id TEXT, thread_id TEXT, content TEXT, "
+            "state TEXT, attempts INTEGER, created_at REAL, updated_at REAL, owner_pid INTEGER, "
+            "owner_started_at INTEGER, last_error TEXT, adapter_profile TEXT)")
+        conn.execute(
+            "INSERT INTO delivery_obligations (obligation_id, session_key, platform, chat_id, content, "
+            "state, attempts, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            ("ob1", session_key, "telegram", "42", "text", "attempting", 1, time.time(), time.time()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_an_unverified_delivery_is_reported_not_refired(state):
+    """A target acked with no delivery proof may already have the message: never refire it."""
+    _delivered_job(state, "unverified", unverified=["telegram:42"])
+    plan = rr.refire_cron_casualties([_casualty("default", "unverified")], root=state, ordered=True)
+    assert plan["refire"] == []
+    assert plan["skipped"]["default/unverified"].startswith("delivery may have landed")
+
+
+def test_a_recorded_delivery_error_blocks_a_refire(state):
+    _delivered_job(state, "errored", delivery_error="telegram: 400 Bad Request")
+    plan = rr.refire_cron_casualties([_casualty("default", "errored")], root=state, ordered=True)
+    assert plan["refire"] == []
+    assert "delivery error recorded" in plan["skipped"]["default/errored"]
+
+
+def test_an_attempting_ledger_row_blocks_a_refire(state):
+    """The ledger's ``attempting`` state means the send started and never acked."""
+    _delivered_job(state, "inflight")
+    _attempting_ledger(state, "cron:telegram:42")
+    plan = rr.refire_cron_casualties([_casualty("default", "inflight")], root=state, ordered=True)
+    assert plan["refire"] == []
+    assert "mid-flight" in plan["skipped"]["default/inflight"]
+
+
+def test_a_job_with_empty_delivery_fields_is_refired(state):
+    _delivered_job(state, "clean")
+    plan = rr.refire_cron_casualties([_casualty("default", "clean")], root=state, ordered=True)
+    assert [j["job_id"] for j in plan["refire"]] == ["clean"]
+
+
+def test_the_flag_off_plan_ignores_delivery_evidence(state):
+    """Control: today's refire plan is unchanged — the evidence rule is ordered-only."""
+    _delivered_job(state, "unverified2", unverified=["telegram:42"])
+    plan = rr.refire_cron_casualties([_casualty("default", "unverified2")], root=state)
+    assert [j["job_id"] for j in plan["refire"]] == ["unverified2"]
+
+
+def test_a_bare_interrupted_is_no_longer_a_shutdown_match_under_the_flag(state):
+    """§6.3 rule 1: ``CRON_SHUTDOWN_NARROW_RE`` drops the bare word; the flag-off scan keeps it."""
+    from hermes_cli import boot_recovery as br
+    cron = state / "cron"
+    cron.mkdir(parents=True, exist_ok=True)
+    now = datetime.now().astimezone().isoformat()
+    (cron / "jobs.json").write_text(json.dumps({"jobs": [
+        {"id": "bare", "name": "bare", "last_status": "error", "last_error": "Operation interrupted",
+         "last_run_at": now, "enabled": True, "state": "scheduled",
+         "schedule": {"kind": "interval", "minutes": 600}},
+        {"id": "shutdown", "name": "shutdown", "last_status": "error",
+         "last_error": "Gateway shutdown (restart) killed the job's tool subprocess before the run finished.",
+         "last_run_at": now, "enabled": True, "state": "scheduled",
+         "schedule": {"kind": "interval", "minutes": 600}},
+    ]}))
+    since = int(time.time()) - 3600
+    assert sorted(c["job_id"] for c in br.scan_cron(state, since)) == ["bare", "shutdown"]
+    assert sorted(c["job_id"] for c in br.scan_cron(state, since, ordered=True)) == ["shutdown"]
+
+
+def test_the_boot_resume_line_carries_the_stopped_restarts_id(state):
+    """§10: the boot writes one ``boot-resume`` line repeating the id the request minted."""
+    from gateway import restart_journal as journal
+
+    journal.write("request", "rid-123", board_s=360.0)
+    journal.write("force", "rid-123", reason="gateway restart")
+    result = {"cards": {"resumed": 2, "left_alone_live_worker": 1}}
+    rr._journal_boot_resume(result, fired=1, plan={"skipped": {"default/x": "cap per boot"}})
+    lines = [r for r in journal.records() if r["kind"] == "boot-resume"]
+    assert len(lines) == 1
+    assert lines[0]["restart_id"] == "rid-123"
+    assert lines[0]["cron_refired"] == 1 and lines[0]["cron_skipped"] == 1
+    assert journal.has_line("rid-123", ("force", "boot-resume"))
+
+
 def test_cron_refire_plan_caps_skips_capacity_and_loop_guard(state):
     for i in range(8):
         _job(state, "default", f"j{i}")

@@ -640,6 +640,13 @@ def delegate_task(
             "(`p` in /agents) or the `delegation.pause` RPC before retrying."
         )
 
+    # Admission closure (§4.1): a spawn admitted during an ordered restart's wind-down would feed
+    # the wait it is waiting on. Control actions (list/steer/stop/continue) returned above, so they
+    # keep working. Flag off: ``admission_closed`` is False and nothing changes.
+    from agent import restart_admission
+    if restart_admission.admission_closed():
+        return tool_error(restart_admission.refusal_message("Delegation spawning"))
+
     top_role = _normalize_role(role)
     # background applies to single tasks AND batches: a batch is ONE async unit
     # that joins on every child and re-enters as a single consolidated message.

@@ -198,15 +198,24 @@ def test_the_park_happens_before_sessions_is_published(board):
     assert runner._restart_phase == rp.SESSIONS
 
 
-def test_a_live_run_at_sessions_publish_raises_the_tripwire(board, caplog):
+def test_a_live_run_at_sessions_publish_raises_the_tripwire(board, caplog, monkeypatch):
+    """§5's tripwire counts OWNED runs: a foreign worker left ``running`` (§4.4 Change 4) must not
+    trip a warning that reads as this gateway's ordering violation."""
     runner = _ordered(make_restart_runner()[0])
     runner._restart_anchor_at = 0.0
     runner._restart_deadline_at = 600.0
     board.live = 3
+    monkeypatch.setattr(rp, "owned_kanban_runs", lambda _r: 2)
     with caplog.at_level(logging.WARNING, logger="gateway.run"):
         rp.tick(runner, 361.0)
-    assert any("restart ordering violated: sessions phase with 3 live kanban run(s)" in r.message
+    assert any("restart ordering violated: sessions phase with 2 live kanban run(s)" in r.message
                for r in caplog.records)
+    # A foreign worker alone (live but not owned) raises nothing.
+    caplog.clear()
+    monkeypatch.setattr(rp, "owned_kanban_runs", lambda _r: 0)
+    with caplog.at_level(logging.WARNING, logger="gateway.run"):
+        rp.tick(runner, 500.0)
+    assert not any("restart ordering violated" in r.message for r in caplog.records)
 
 
 def test_flag_off_keeps_the_publish_then_park_order(board):

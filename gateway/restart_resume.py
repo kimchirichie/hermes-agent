@@ -51,14 +51,87 @@ def _profile_home(root: Path, profile: str) -> Path:
     return root if profile == "default" else root / "profiles" / profile
 
 
+def _attempting_cron_targets(root: Path, since: float) -> set[str]:
+    """``session_key``s of cron deliveries that were mid-send (state ``attempting``) since *since*.
+
+    The delivery ledger's ``attempting`` state means "the send was started and its acknowledgement
+    never arrived", so the platform MAY have the message. Cron rows carry ``cron:<platform>:<chat>``
+    as their session key, which is exactly the target a refire would send to again. Read-only, and
+    best-effort: an unreadable store answers "no evidence" — the other two checks still apply.
+    """
+    import sqlite3
+
+    db = root / "state.db"
+    if not db.is_file():
+        return set()
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        return set()
+    try:
+        rows = conn.execute(
+            "SELECT session_key FROM delivery_obligations WHERE state = 'attempting' "
+            "AND session_key LIKE 'cron:%' AND updated_at >= ?", (float(since),)).fetchall()
+        return {str(row[0]) for row in rows if row and row[0]}
+    except sqlite3.Error:  # no ledger in this store yet, or a shape this build does not know
+        return set()
+    finally:
+        conn.close()
+
+
+def _deliver_session_keys(job: dict) -> set[str]:
+    """The ledger session keys a job's ``deliver`` targets would use (``cron:<platform>:<chat>[:thread]``)."""
+    try:
+        from cron.scheduler_delivery import _resolve_delivery_targets
+
+        targets = _resolve_delivery_targets(job)
+    except Exception:
+        return set()
+    keys = set()
+    for target in targets:
+        platform = str(target.get("platform") or "").strip().lower()
+        chat = str(target.get("chat_id") or "").strip()
+        if not platform or not chat:
+            continue
+        key = f"cron:{platform}:{chat}"
+        if target.get("thread_id"):
+            key += f":{target['thread_id']}"
+        keys.add(key)
+    return keys
+
+
+def _delivery_evidence(job: dict, attempting: set[str]) -> str:
+    """Why this casualty may have delivered already, or '' when nothing may have landed (§6.3, I5).
+
+    Three independent signals, any one of which blocks a refire: a target acked with no delivery
+    proof (``last_delivery_unverified``), a recorded delivery error (``last_delivery_error``), or a
+    ledger row that was mid-send to one of this job's own targets (``attempting``).
+    """
+    if job.get("last_delivery_unverified"):
+        return "delivery may have landed (unverified target)"
+    if str(job.get("last_delivery_error") or "").strip():
+        return "delivery may have landed (delivery error recorded)"
+    if _deliver_session_keys(job) & attempting:
+        return "delivery may have landed (send was mid-flight)"
+    return ""
+
+
 def refire_cron_casualties(casualties: list[dict], *, root: Path, stagger_s: float = CRON_STAGGER_S,
-                           cap: int = CRON_CAP, now: Optional[float] = None) -> dict[str, Any]:
+                           cap: int = CRON_CAP, now: Optional[float] = None,
+                           ordered: bool = False, since: Optional[float] = None) -> dict[str, Any]:
     """Pick the casualties that may refire now. Returns ``{refire: [...], skipped: {job: why}}``; the
     caller fires them staggered. A job that already refired for a previous boot and died again is
-    reported, not refired (loop guard)."""
+    reported, not refired (loop guard).
+
+    ``ordered`` (``agent.restart_ordered``) adds the delivery-evidence rule (§6.3, r1 I5): a job
+    whose own delivery record cannot prove that nothing landed is reported, never refired, so a
+    partial outward send cannot be delivered twice. Flag off keeps today's plan exactly.
+    """
     from datetime import datetime
     now = time.time() if now is None else now
+    since = float(since) if since is not None else now - 6 * 3600
     previous = set(_read_json(_state_dir() / REFIRED_NAME) or [])
+    attempting = _attempting_cron_targets(root, since) if ordered else set()
     refire: list[dict] = []
     skipped: dict[str, str] = {}
     for job in casualties:
@@ -79,6 +152,11 @@ def refire_cron_casualties(casualties: list[dict], *, root: Path, stagger_s: flo
         if not live or not live.get("enabled", True) or live.get("state") in ("paused", "completed"):
             skipped[key] = "paused or gone"
             continue
+        if ordered:
+            why = _delivery_evidence(live, attempting)
+            if why:
+                skipped[key] = why
+                continue
         nxt = live.get("next_run_at")
         try:
             if nxt and 0 <= datetime.fromisoformat(str(nxt)).timestamp() - now < CRON_SOON_S:
@@ -157,18 +235,25 @@ async def run_phased_boot_recovery(runner) -> str:
     from hermes_cli import boot_recovery as br
     from hermes_constants import get_default_hermes_root
     line = "boot-recovery: sweep did not run"
+    ordered = bool(getattr(getattr(runner, "_restart_phase_settings", None), "ordered", False))
     try:
         now = time.time()
         since = int(now - br.DEFAULT_LOOKBACK_HOURS * 3600)
         result = await asyncio.to_thread(br.run, file_card=False)
         root = get_default_hermes_root()
-        plan = refire_cron_casualties(result["cron_casualties"], root=root)
+        if ordered:
+            # §6.3: the narrow shutdown match and the delivery-evidence refire rule are ordered-only,
+            # so the flag-off boot scans and refires exactly as today.
+            result["cron_casualties"] = await asyncio.to_thread(br.scan_cron, root, since, ordered=True)
+        plan = refire_cron_casualties(result["cron_casualties"], root=root, ordered=ordered, since=since)
         fired = await fire_first_then_stagger(plan, root)
         handoff_missing = await asyncio.to_thread(count_handoff_missing, since)
         guard = "tripped" if getattr(runner, "_restart_loop_guard_tripped", False) else "ok"
         line = self_check_line(result, fired, handoff_missing, guard)
         bad = failures(result, handoff_missing, guard, plan)
         unrecovered = list(result["unrecovered"]) + bad
+        if ordered:
+            _journal_boot_resume(result, fired, plan)
         if unrecovered or result["errors"]:
             await asyncio.to_thread(br._file_card, unrecovered, result["errors"], now)
         logger.info(line)
@@ -182,6 +267,30 @@ async def run_phased_boot_recovery(runner) -> str:
         except Exception:
             logger.exception("Boot recovery could not file its failure card")
     return line
+
+
+def _journal_boot_resume(result: dict[str, Any], fired: int, plan: dict[str, Any]) -> None:
+    """One ``boot-resume`` line carrying the stopped restart's id (§10, §7.2's other artifact).
+
+    The id comes from the journal itself: the ``request``/``force`` line the previous process wrote
+    is the only durable link between the restart that stopped and this boot. No id => no line, so a
+    first boot after a crash writes nothing and §7.2 settles nothing.
+    """
+    try:
+        from gateway import restart_journal as journal
+
+        restart_id = journal.latest_restart_id()
+        if not restart_id:
+            return
+        # §7.2's settlement reads a `force` (or `boot-resume`) line with this id; the stop's own line is
+        # written by the shutdown park below, so nothing here may assume one exists yet.
+        cards = result.get("cards") or {}
+        journal.write("boot-resume", restart_id, cron_refired=fired,
+                      cron_skipped=len(plan.get("skipped") or {}),
+                      cards_resumed=cards.get("resumed"),
+                      left_alone=cards.get("left_alone_live_worker"))
+    except Exception:
+        logger.debug("restart journal boot-resume line failed", exc_info=True)
 
 
 async def fire_first_then_stagger(plan: dict[str, Any], root: Path) -> int:

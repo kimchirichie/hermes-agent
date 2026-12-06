@@ -500,9 +500,15 @@ def _start_gateway_start_cron_and_housekeeping(runner):
             [p[0] if isinstance(p, tuple) else p for p in cron_profile_homes])
 
     # Only the in-process ticker polls local due jobs, so only it gets the external-drain dispatch gate.
+    # Under ``agent.restart_ordered`` the same gate also closes admission for the whole phased wait
+    # (§4.1): a job admitted inside the drain could never have been part of the request's plan, and
+    # the one-shot grace survives the hold through ``cron/dispatch_hold.py``. Flag off (or
+    # ``restart_phased`` alone) = today's ``_draining``/external-drain gate, byte for byte.
     if isinstance(cron_provider, InProcessCronScheduler):
+        from agent.restart_admission import restart_admission_closed
         cron_start_kwargs["can_dispatch"] = lambda: not (
-            runner._draining or runner._external_drain_active)
+            runner._draining or runner._external_drain_active
+            or restart_admission_closed(runner))
     # Supervised: a ticker that dies without a stop request is respawned by housekeeping (#111010).
     from cron.scheduler_thread import SupervisedTickerThread
     cron_thread = SupervisedTickerThread(

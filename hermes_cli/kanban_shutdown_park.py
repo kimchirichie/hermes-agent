@@ -225,6 +225,57 @@ def count_owned_runs(owner_pid: Optional[int] = None, boards: Optional[list[str]
     return total
 
 
+def _row_worker_alive(row: Any) -> bool:
+    """True when the row's ``worker_pid`` is live AND still the worker that was spawned (§3 clause 2)."""
+    from hermes_cli.kanban_db_dispatch import _worker_alive
+
+    kb = _kb()
+    try:
+        pid = int(kb._row_get(row, "worker_pid"))
+    except (TypeError, ValueError):
+        return False
+    return _worker_alive(pid, kb._row_get(row, "worker_started_at"))
+
+
+def count_live_runs(owner_pid: Optional[int] = None, boards: Optional[list[str]] = None) -> dict[str, int]:
+    """The §3 two-clause census over every live board, one pass: ``owned``, ``live``, ``union``.
+
+    ``owned`` is today's count (``count_owned_runs``); ``live`` is every ``running`` card whose
+    ``worker_pid`` passes ``_worker_alive`` — owned or not (r1 I6: kanban workers are detached and
+    outlive the gateway that spawned them, so an owned-only count can read zero while a worker from
+    a previous generation is mid-request). ``union`` is what phase 1 waits on: every owned run plus
+    every live worker (§4.4 Change 2). A board that cannot be read is logged and skipped, never
+    counted as zero silently.
+    """
+    from hermes_cli import kanban_db_connect as kbc
+
+    me = int(owner_pid or os.getpid())
+    owned = live = union = 0
+    for slug in boards or _board_slugs():
+        conn = None
+        try:
+            conn = kbc.connect(board=slug)
+            rows = conn.execute(
+                "SELECT id, worker_pid, worker_started_at, current_run_id FROM tasks "
+                "WHERE status = 'running' AND worker_pid IS NOT NULL"
+            ).fetchall()
+            for row in rows:
+                is_owned = _owned_by_this_process(conn, row, me)
+                is_live = _row_worker_alive(row)
+                owned += is_owned
+                live += is_live
+                union += bool(is_owned or is_live)
+        except Exception as exc:
+            logger.warning("kanban park: board %s not counted (%s)", slug, exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return {"owned": owned, "live": live, "union": union}
+
+
 def signal_parked(parked: list[dict]) -> None:
     """SIGTERM the workers of runs that were just parked (the handoff and the park are already written)."""
     import signal
@@ -278,3 +329,65 @@ def park_owned_runs_best_effort(reason: str, handoff: Optional[str] = None,
     except Exception as exc:
         logger.warning("kanban park: skipped (%s)", exc)
         return []
+
+
+def park_all_running(reason: str, *, owner_pid: Optional[int] = None, boards: Optional[list[str]] = None,
+                     handoff: Optional[str] = None,
+                     keep_current_handoff: Optional[Callable[[str], str]] = None) -> dict[str, list[dict]]:
+    """Count every live worker; park only the ones this process can signal (§4.4 Change 4).
+
+    Returns ``{"parked": [...], "foreign": [{board, task_id, pid}]}``. A card whose live worker is
+    NOT owned by this process is **never parked**: ``park_run`` would clear its ``worker_pid`` and
+    set the card ``ready`` while the process is still alive, so the dispatcher would spawn a second
+    worker in the same workspace (boot recovery's ``left_alone`` covers only ``status='running'``).
+    Such a card is counted and logged, and left ``running`` with its ``worker_pid`` intact; boot
+    keeps it ``left_alone``. A foreign card gets no handoff comment, because nothing about its run
+    is ending here.
+
+    Only ordered callers use this; the flag-off shutdown keeps ``park_owned_runs`` (which silently
+    skips foreign cards) so today's path is unchanged.
+    """
+    from hermes_cli import kanban_db_connect as kbc
+
+    me = int(owner_pid or os.getpid())
+    parked: list[dict] = []
+    foreign: list[dict] = []
+    for slug in boards or _board_slugs():
+        conn = None
+        try:
+            conn = kbc.connect(board=slug)
+            rows = conn.execute(
+                "SELECT id, claim_lock, worker_pid, worker_started_at, current_run_id FROM tasks "
+                "WHERE status = 'running' AND worker_pid IS NOT NULL"
+            ).fetchall()
+            kb = _kb()
+            for row in rows:
+                pid = kb._row_get(row, "worker_pid")
+                if not _row_worker_alive(row):
+                    continue  # a dead pid is boot recovery's reclaim, not this sweep's park
+                if not _owned_by_this_process(conn, row, me):
+                    logger.warning(
+                        "restart: foreign worker %s on %s/%s cannot be signalled; left running",
+                        pid, slug, row["id"])
+                    foreign.append({"board": slug, "task_id": row["id"], "pid": pid})
+                    continue
+                run_id = kb._row_get(row, "current_run_id")
+                extra = None
+                if handoff is not None and not _write_handoff(
+                        conn, row["id"], handoff, run_id=run_id, keep_current_handoff=keep_current_handoff):
+                    extra = {"handoff_missing": True}
+                done = park_run(
+                    conn, row["id"], claim_lock=row["claim_lock"], pid=int(pid),
+                    run_id=run_id, reason=reason, extra_payload=extra,
+                )
+                if done is not None:
+                    parked.append({"board": slug, **done})
+        except Exception as exc:
+            logger.warning("kanban park: board %s skipped (%s)", slug, exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return {"parked": parked, "foreign": foreign}

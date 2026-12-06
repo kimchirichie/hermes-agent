@@ -807,6 +807,16 @@ what would have named the 2026-12-03 holder in one line instead of a forensic pa
 receipt" (I4). The `request` line mints it, `force` and `boot-resume` repeat it, and an `unknown`
 admission is settled only against a line with that id.
 
+**Shipped in step 2.** `gateway/restart_journal.py` writes `<hermes_home>/state/restart_journal.jsonl`
+(the launch root, so a gateway in any profile home and the boot sweep read one file), rotating at
+1 MB into `restart_journal.1.jsonl` (two files kept). Lines: `request` (mints the id, once per
+request), `phase` (one per published ordered tick, carrying `elapsed_s`, `live_kanban_runs`),
+`hold` (once per restart per foreign-worker count: the reason phase 1 ran to its budget),
+`park`/`signal` (board/task ids, pids), `force` (at the stop) and `boot-resume` (the boot sweep,
+repeating the stopped restart's id). Every write is best-effort — a journal failure never holds or
+fails a restart — and the whole module is called only under `agent.restart_ordered`, so a flag-off
+gateway writes no file at all.
+
 ## 11. Rollout and rollback
 
 1. **Land inert.** All changes behind `agent.restart_ordered: false`. `main-rick` green, `python
@@ -876,7 +886,12 @@ Four PR-sized steps, each independently testable and each flag-gated:
 2. **Admission closure and the journal** — cron and delegation gates (with the in-process scope
    stated), every-board worker counting, owned-only parking with foreign cards left `running`,
    `restart_journal.jsonl` + `restart_id`. (§4.1, §4.4.4, §10) The journal is in this step because
-   §7.2's settlement depends on it.
+   §7.2's settlement depends on it. **Shipped in step 2** on `agent.restart_ordered`:
+   `agent/restart_admission.py` (`restart_admission_closed(runner)` wired into the in-process cron
+   gate and the `delegate_task` spawn; `admission_closed()` for the agent side),
+   `hermes_cli/kanban_shutdown_park.py::count_live_runs` / `park_all_running`,
+   `gateway/restart_journal.py`, and the §6.3 refire rule (`CRON_SHUTDOWN_NARROW_RE` plus the
+   delivery-evidence check in `refire_cron_casualties(ordered=True)`).
 3. **Resume** — handoff rendering + repair, unknown-admission settlement (against `restart_id`),
    durable voice record + boot turn. (§7)
 4. **Default flip + docs** — `restart_ordered` default true, policy-doc correction in

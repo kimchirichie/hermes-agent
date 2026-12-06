@@ -99,11 +99,28 @@ def load_phase_settings() -> Optional[PhaseSettings]:
 
 
 def anchor_deadline(runner, now: float) -> float:
-    """Set the request's deadline once (monotonic); every later call returns the same instant."""
+    """Set the request's deadline once (monotonic); every later call returns the same instant.
+
+    Under ``agent.restart_ordered`` the same first call mints the ``restart_id`` (§10) and writes
+    the journal's ``request`` line, so every later line and §7.2's settlement have one artifact to
+    key on. A second request never moves the deadline and never mints a second id.
+    """
     if getattr(runner, "_restart_deadline_at", None) is None:
+        settings = runner._restart_phase_settings
         runner._restart_anchor_at = now
-        runner._restart_deadline_at = now + runner._restart_phase_settings.deadline_s
+        runner._restart_deadline_at = now + settings.deadline_s
         runner._restart_status_published_at = None  # a new request publishes on its first tick
+        runner._restart_restart_id = None
+        runner._restart_journal_foreign = set()
+        runner._restart_journal_hold_keys = set()
+        if _ordered(runner):
+            from gateway import restart_journal as journal
+            runner._restart_restart_id = journal.mint_restart_id()
+            journal.write(
+                "request", runner._restart_restart_id,
+                deadline_s=settings.deadline_s, reserve_s=settings.reserve_s,
+                board_s=settings.board_s, sessions_s=settings.sessions_s,
+            )
     return runner._restart_deadline_at
 
 
@@ -115,10 +132,27 @@ def clear_request(runner) -> None:
     runner._restart_board_parked = False
     runner._restart_sessions_at = None
     runner._restart_status_published_at = None
+    runner._restart_restart_id = None
+    runner._restart_journal_foreign = set()
+    runner._restart_journal_hold_keys = set()
 
 
 def live_kanban_runs(runner) -> int:
-    """Kanban runs this gateway owns that are still running, across every live board."""
+    """The §3 clause-2 census: every live kanban worker on every live board, owned or not.
+
+    Under ``agent.restart_ordered`` this is the union of runs this process owns and every
+    ``running`` card whose ``worker_pid`` is alive and still the worker that was spawned — a
+    detached worker from a previous gateway generation holds phase 1 open for its full budget
+    (§4.4 Change 2). With the flag off it stays today's owned-only count.
+    """
+    from hermes_cli.kanban_shutdown_park import count_live_runs, count_owned_runs
+    if not _ordered(runner):
+        return count_owned_runs()
+    return count_live_runs()["union"]
+
+
+def owned_kanban_runs(runner) -> int:
+    """Runs THIS process owns (the §5 WARNING tripwire's count; a foreign worker is never it)."""
     from hermes_cli.kanban_shutdown_park import count_owned_runs
     return count_owned_runs()
 
@@ -158,6 +192,11 @@ def park_board_stragglers(runner) -> list[dict]:
     Under ``agent.restart_ordered`` a card whose current run already wrote a ``[handoff]`` keeps
     it — one line naming the budget is appended instead of overwriting the worker's own account
     with ``TIMEOUT_HANDOFF`` (§4.3). Flag off keeps today's unconditional overwrite.
+
+    Ordered also parks through ``park_all_running`` (§4.4 Change 4): a card whose live worker this
+    process cannot signal is counted, logged as foreign and left ``running`` — never parked, so no
+    second worker is spawned beside a wedged one. Only the owned subset is signalled. Flag off keeps
+    ``park_owned_runs_best_effort`` (which silently skips foreign cards), byte-for-byte today.
     """
     if getattr(runner, "_restart_board_parked", False):
         return []
@@ -167,11 +206,28 @@ def park_board_stragglers(runner) -> list[dict]:
         parked = park_owned_runs_best_effort("gateway restart", handoff=TIMEOUT_HANDOFF)
         signal_parked(parked)
         return parked
+    from hermes_cli.kanban_shutdown_park import park_all_running
     budget = runner._restart_phase_settings.board_s
-    parked = park_owned_runs_best_effort(
-        "gateway restart", handoff=TIMEOUT_HANDOFF,
-        keep_current_handoff=lambda existing: _append_budget_line(existing, budget))
+    try:
+        result = park_all_running(
+            "gateway restart", handoff=TIMEOUT_HANDOFF,
+            keep_current_handoff=lambda existing: _append_budget_line(existing, budget))
+    except Exception as exc:  # a parking failure must not block the restart
+        logger.warning("restart: straggler park skipped (%s)", exc)
+        return []
+    parked, foreign = result["parked"], result["foreign"]
+    journal = _journal()
+    restart_id = getattr(runner, "_restart_restart_id", None)
+    for item in foreign:
+        getattr(runner, "_restart_journal_foreign", set()).add(item["task_id"])
     signal_parked(parked)
+    if journal is not None:
+        journal.write("park", restart_id,
+                      parked=[f"{p['board']}/{p['task_id']}" for p in parked],
+                      foreign=[f"{f['board']}/{f['task_id']}" for f in foreign],
+                      budget_s=budget)
+        if parked:
+            journal.write("signal", restart_id, pids=[p.get("pid") for p in parked])
     return parked
 
 
@@ -209,6 +265,9 @@ def tick(runner, now: float) -> str:
     restart path refreshes ``updated_at``, so a worker's snapshot would go stale under the 120 s
     runtime-status TTL while the deadline is still live. Throttled to at most one write per
     :data:`_REPUBLISH_EVERY_S`; flag off writes only on a phase change, as today.
+
+    Ordered also appends one ``phase`` line per published tick to the drain journal (§10) — ids
+    and counts only — so a long board phase leaves a trail instead of a single overwritten slot.
     """
     anchor_deadline(runner, now)
     previous = getattr(runner, "_restart_phase", None)
@@ -234,15 +293,73 @@ def tick(runner, now: float) -> str:
             published = True
     if published and _ordered(runner):
         runner._restart_status_published_at = now
+        _journal_tick(runner, now, phase)
     if not _ordered(runner) and now - runner._restart_anchor_at >= runner._restart_phase_settings.board_s:
         park_board_stragglers(runner)
     return phase
 
 
-def _warn_if_runs_live_at_sessions(runner) -> None:
-    """The rollout's tripwire (§5): ``sessions`` published with an owned run still live."""
+def _journal_tick(runner, now: float, phase: str) -> None:
+    """One ``phase`` line per published ordered tick, plus the foreign-worker hold (§10)."""
+    journal = _journal()
+    if journal is None:
+        return
+    elapsed = round(now - runner._restart_anchor_at, 1)
+    restart_id = getattr(runner, "_restart_restart_id", None)
+    hold = _foreign_hold(runner, now) if phase == BOARD else {}
+    journal.write("phase", restart_id, phase=phase, elapsed_s=elapsed,
+                  live_kanban_runs=_safe_live(runner), **hold)
+    if phase == FORCE:
+        journal.write("force", restart_id, elapsed_s=elapsed,
+                      live_kanban_runs=_safe_live(runner))
+    if hold:
+        key = (restart_id, hold["foreign_live"])
+        seen = getattr(runner, "_restart_journal_hold_keys", None)
+        if seen is None:
+            seen = runner._restart_journal_hold_keys = set()
+        if key not in seen:
+            seen.add(key)
+            journal.write("hold", restart_id, reason="foreign worker long tool run",
+                          **hold)
+
+
+def _journal():
+    """The journal module under the ordered flag, else None (a flag-off gateway writes nothing)."""
     try:
-        live = live_kanban_runs(runner)
+        from gateway import restart_journal
+
+        return restart_journal
+    except Exception:  # an unreadable journal module must not hold a restart
+        return None
+
+
+def _foreign_hold(runner, now: float) -> dict:
+    """The foreign workers still live at this tick — the reason phase 1 cannot end early (§4.4.4).
+
+    Recorded once per restart per foreign card in the journal (``hold``), so the rollout's
+    evidence shows WHY a board phase ran to its budget: a worker this gateway cannot signal.
+    """
+    try:
+        from hermes_cli.kanban_shutdown_park import count_live_runs
+
+        census = count_live_runs()
+    except Exception:
+        return {}
+    foreign_live = census["live"] - census["owned"]
+    if foreign_live <= 0:
+        return {}
+    return {"foreign_live": foreign_live, "owned_live": census["owned"],
+            "held_elapsed_s": round(now - runner._restart_anchor_at, 1)}
+
+
+def _warn_if_runs_live_at_sessions(runner) -> None:
+    """The rollout's tripwire (§5): ``sessions`` published with an OWNED run still live.
+
+    Counted on owned runs only: a foreign worker is deliberately left ``running`` (§4.4 Change 4),
+    so it must not trip a warning that would read as this gateway's ordering violation.
+    """
+    try:
+        live = owned_kanban_runs(runner)
     except (OSError, ImportError):  # the board is unreadable: no tripwire verdict either way
         return
     if live:
