@@ -52,6 +52,27 @@ def _publish(home, phase, requested=True):
     if phase:
         rec["restart_phase"] = phase
     (home / "gateway_state.json").write_text(json.dumps(rec))
+    _reset_record_cache()
+
+
+def _reset_record_cache():
+    """The record read is cached ~1 s by file identity; a test rewrite must be visible at once."""
+    from agent import restart_soft_stop as rss
+    rss._RECORD_CACHE.update(key=None, fields=None, at=0.0)
+
+
+def _publish_ordered(home, phase="board", deadline_in=60.0, ordered=True, requested=True):
+    """An ordered-restart snapshot: the mode travels with the phase, as ``_update_runtime_status``
+    publishes it. ``deadline_in`` is seconds from now (negative = a stale, past deadline)."""
+    rec = {
+        "restart_requested": requested,
+        "restart_ordered": ordered,
+        "restart_phase": phase,
+        "restart_deadline_at": round(time.time() + deadline_in, 1),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+    }
+    (home / "gateway_state.json").write_text(json.dumps(rec))
+    _reset_record_cache()
 
 
 def _card(tid):

@@ -11,7 +11,6 @@ file so a restart or a one-shot dispatcher sees it too); a lane never seen good 
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import logging
 import os
@@ -168,8 +167,10 @@ def state_txn():
     path = state_path()
     lock_f = None
     try:
+        import fcntl  # POSIX-only: imported here so a Windows import of this module does not fail
         path.parent.mkdir(parents=True, exist_ok=True)
-        lock_f = open(str(path) + ".lock", "a+", encoding="utf-8")
+        lock_path = str(path) + ".lock"
+        lock_f = open(lock_path, "a+", encoding="utf-8")
         deadline = time.monotonic() + LOCK_WAIT_SECONDS
         while True:
             try:
@@ -189,7 +190,7 @@ def state_txn():
         state = None
         if path.exists():
             try:
-                state = json.loads(path.read_text())
+                state = json.loads(path.read_text(encoding="utf-8-sig"))
                 if not isinstance(state, dict):
                     raise ValueError("not an object")
             except Exception as exc:
@@ -204,7 +205,7 @@ def state_txn():
         _MEM = state
         tmp = path.with_name(path.name + f".tmp{os.getpid()}")
         try:
-            tmp.write_text(json.dumps(_jsonable(state), indent=1, sort_keys=True))
+            tmp.write_text(json.dumps(_jsonable(state), indent=1, sort_keys=True), encoding="utf-8")
             os.replace(tmp, path)
         except OSError as exc:
             logger.warning("kanban lanes: cannot write %s (%s)", path, exc)
