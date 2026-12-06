@@ -58,8 +58,10 @@ def home(tmp_path, monkeypatch):
 @pytest.fixture
 def workers():
     """Live worker processes: one this test owns (a direct child) and one that is provably foreign."""
+    from tests.waiting import wait_until
+
     procs = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"]) for _ in range(2)]
-    time.sleep(0.3)
+    wait_until(lambda: all(p.poll() is None for p in procs), what="both worker processes alive")
     yield procs
     for proc in procs:
         if proc.poll() is None:

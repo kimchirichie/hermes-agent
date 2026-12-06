@@ -213,7 +213,7 @@ def park_board_stragglers(runner) -> list[dict]:
             "gateway restart", handoff=TIMEOUT_HANDOFF,
             keep_current_handoff=lambda existing: _append_budget_line(existing, budget))
     except Exception as exc:  # a parking failure must not block the restart
-        logger.warning("restart: straggler park skipped (%s)", exc)
+        logger.warning("restart: straggler park skipped (%s)", exc, exc_info=True)
         return []
     parked, foreign = result["parked"], result["foreign"]
     journal = _journal()
@@ -330,6 +330,7 @@ def _journal():
 
         return restart_journal
     except Exception:  # an unreadable journal module must not hold a restart
+        logger.debug("restart journal module unavailable", exc_info=True)
         return None
 
 
@@ -343,7 +344,8 @@ def _foreign_hold(runner, now: float) -> dict:
         from hermes_cli.kanban_shutdown_park import count_live_runs
 
         census = count_live_runs()
-    except Exception:
+    except Exception:  # an unreadable board means no hold verdict either way
+        logger.debug("foreign-worker census failed", exc_info=True)
         return {}
     foreign_live = census["live"] - census["owned"]
     if foreign_live <= 0:
@@ -389,5 +391,6 @@ def published_phase_fields(runner) -> dict:
 def _safe_live(runner) -> Any:
     try:
         return live_kanban_runs(runner)
-    except Exception:
+    except Exception:  # a log/journal field: "unknown" is the honest value
+        logger.debug("live kanban count failed", exc_info=True)
         return "unknown"

@@ -61,11 +61,14 @@ def _attempting_cron_targets(root: Path, since: float) -> set[str]:
     """
     import sqlite3
 
+    from hermes_cli.sqlite_safe_read import connect_tracked
+    from sqlite_support import read_only_db_uri
+
     db = root / "state.db"
     if not db.is_file():
         return set()
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        conn = connect_tracked(read_only_db_uri(db), uri=True, timeout=5, tracking_path=db)
     except sqlite3.Error:
         return set()
     try:
@@ -74,6 +77,7 @@ def _attempting_cron_targets(root: Path, since: float) -> set[str]:
             "AND session_key LIKE 'cron:%' AND updated_at >= ?", (float(since),)).fetchall()
         return {str(row[0]) for row in rows if row and row[0]}
     except sqlite3.Error:  # no ledger in this store yet, or a shape this build does not know
+        logger.debug("delivery ledger read failed", exc_info=True)
         return set()
     finally:
         conn.close()
@@ -85,7 +89,8 @@ def _deliver_session_keys(job: dict) -> set[str]:
         from cron.scheduler_delivery import _resolve_delivery_targets
 
         targets = _resolve_delivery_targets(job)
-    except Exception:
+    except Exception:  # an unresolvable target is no evidence of a landed send
+        logger.debug("cron delivery target resolution failed", exc_info=True)
         return set()
     keys = set()
     for target in targets:

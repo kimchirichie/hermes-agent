@@ -266,13 +266,13 @@ def count_live_runs(owner_pid: Optional[int] = None, boards: Optional[list[str]]
                 live += is_live
                 union += bool(is_owned or is_live)
         except Exception as exc:
-            logger.warning("kanban park: board %s not counted (%s)", slug, exc)
+            logger.warning("kanban park: board %s not counted (%s)", slug, exc, exc_info=True)
         finally:
             if conn is not None:
                 try:
                     conn.close()
-                except Exception:
-                    pass
+                except Exception:  # closing a read connection we already finished with
+                    logger.debug("kanban park: close of board %s failed", slug, exc_info=True)
     return {"owned": owned, "live": live, "union": union}
 
 
@@ -383,11 +383,11 @@ def park_all_running(reason: str, *, owner_pid: Optional[int] = None, boards: Op
                 if done is not None:
                     parked.append({"board": slug, **done})
         except Exception as exc:
-            logger.warning("kanban park: board %s skipped (%s)", slug, exc)
+            logger.warning("kanban park: board %s skipped (%s)", slug, exc, exc_info=True)
         finally:
             if conn is not None:
                 try:
                     conn.close()
-                except Exception:
-                    pass
+                except Exception:  # closing a write connection the park already finished with
+                    logger.debug("kanban park: close of board %s failed", slug, exc_info=True)
     return {"parked": parked, "foreign": foreign}

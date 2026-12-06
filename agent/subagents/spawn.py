@@ -52,6 +52,7 @@ from tools.delegate_tool_tasks import (
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
 )
 from agent.subagents.tuning import pin_child_service_tier
+from agent import restart_admission
 from agent.subagents.toolsets import (
     DELEGATE_BLOCKED_TOOLS, _expand_parent_toolsets, _resolve_child_toolsets, _strip_blocked_tools,
 )
@@ -643,7 +644,6 @@ def delegate_task(
     # Admission closure (§4.1): a spawn admitted during an ordered restart's wind-down would feed
     # the wait it is waiting on. Control actions (list/steer/stop/continue) returned above, so they
     # keep working. Flag off: ``admission_closed`` is False and nothing changes.
-    from agent import restart_admission
     if restart_admission.admission_closed():
         return tool_error(restart_admission.refusal_message("Delegation spawning"))
 
