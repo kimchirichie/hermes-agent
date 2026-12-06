@@ -353,6 +353,25 @@ def _ok(**fields: Any) -> str:
     return json.dumps({"ok": True, **fields})
 
 
+def _latest_acceptance_receipt(conn, tid: str) -> Optional[dict]:
+    """Newest ``pr_acceptance`` receipt on the card, or None. Its ``cause`` separates a
+    checker outage (``checker``) from unverified work (``work``)."""
+    try:
+        row = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' "
+            "ORDER BY created_at DESC, id DESC LIMIT 1", (tid,),
+        ).fetchone()
+    except Exception:
+        return None
+    if row is None or not row[0]:
+        return None
+    try:
+        receipt = json.loads(row[0])
+    except (TypeError, ValueError):
+        return None
+    return receipt if isinstance(receipt, dict) else None
+
+
 def _ok_landed(kb, conn, tid: str, default_status: str, **extra: Any) -> str:
     """Success payload reporting where the task actually landed (routing may
     not leave it in the requested status)."""
@@ -850,8 +869,21 @@ def _handle_complete(args: dict, **kw) -> str:
                 raise _Reject(
                     f"could not complete {tid}: unsatisfied parent dependencies: "
                     f"{detail}; complete the parents first (done or archived)")
-            _check(False, (task.last_failure_error if task else None) or
-                   f"could not complete {tid} (unknown id, stale run, or already terminal)")
+            failure = (task.last_failure_error if task else None) or \
+                f"could not complete {tid} (unknown id, stale run, or already terminal)"
+            # A checker-side outage is not a verdict on the work: say so plainly, so the
+            # model neither retries blindly nor blocks the card as if the work failed
+            # (t_0a204f22). The receipt's ``cause`` is the authority.
+            receipt = _latest_acceptance_receipt(conn, tid)
+            if receipt is not None and receipt.get("cause") == "checker":
+                raise _Reject(
+                    f"kanban_complete not accepted: the PR-acceptance CHECKER could not read "
+                    f"GitHub ({receipt.get('classification')}: {receipt.get('detail', '')}). "
+                    f"This is a gate outage, not a judgement on your work — nothing about the "
+                    f"card is wrong and the retry budget was not spent. Your task is still "
+                    f"in-flight. Retry kanban_complete once the checker can read the PR "
+                    f"({receipt.get('recovery', '')}).")
+            _check(False, failure)
         run = kb.latest_run(conn, tid)
         # Artifact staging is atomic with the completion write, so a worker that
         # read `kanban_attachments` before completing saw an empty list and has

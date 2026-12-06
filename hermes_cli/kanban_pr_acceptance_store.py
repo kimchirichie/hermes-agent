@@ -1,6 +1,8 @@
 """Persist acceptance with the same ownership snapshot as the terminal write."""
 from __future__ import annotations
 
+import json
+
 from hermes_cli.kanban_db_connect import write_txn
 from hermes_cli.kanban_pr_acceptance import _PR, collect_acceptance
 
@@ -36,7 +38,15 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata):
 
 
 def record_acceptance(conn, task_id, acceptance):
-    """Called under complete_task's write_txn, before its terminal UPDATE."""
+    """Called under complete_task's write_txn, before its terminal UPDATE.
+
+    A receipt with ``cause == "checker"`` means the acceptance READ failed (auth,
+    infra, stale) — the card's work was never judged. That must not spend the
+    card's retry budget: the open run is stamped ``infrastructure`` so the
+    dispatcher's protocol-violation streak skips it and the breaker never counts
+    a checker-side outage as a failed attempt (t_0a204f22). ``consecutive_failures``
+    is only ever moved by ``_record_task_failure``, which this path does not call.
+    """
     from hermes_cli.kanban_db import _append_event
     snapshot, receipt = acceptance
     if _snapshot(conn, task_id) != snapshot:
@@ -45,4 +55,24 @@ def record_acceptance(conn, task_id, acceptance):
     if not receipt["ok"]:
         detail = f"PR acceptance {receipt['classification']}: {receipt.get('detail', '')} {receipt['recovery']}"
         conn.execute("UPDATE tasks SET last_failure_error=? WHERE id=?", (detail, task_id))
+        if receipt.get("cause") == "checker":
+            _mark_run_infrastructure(conn, snapshot[0])
     return receipt["ok"]
+
+
+def _mark_run_infrastructure(conn, run_id):
+    """Stamp ``infrastructure: true`` on the open run's metadata (merge, not replace)."""
+    if run_id is None:
+        return
+    row = conn.execute("SELECT metadata FROM task_runs WHERE id = ?", (run_id,)).fetchone()
+    if row is None:
+        return
+    try:
+        meta = json.loads(row[0]) if row[0] else {}
+    except (TypeError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    meta["infrastructure"] = True
+    meta["pr_acceptance_checker_failure"] = True
+    conn.execute("UPDATE task_runs SET metadata = ? WHERE id = ?", (json.dumps(meta), run_id))

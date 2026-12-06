@@ -65,6 +65,28 @@ neutral **required** evidence cannot complete the card. Neither can zero-run
 acceptance, unreadable policy or GitHub API failures. A repository without required
 checks needs a local-only contract. `gh` must be authenticated with read access to
 the repository's checks and rules; no remote writes are performed by this gate.
+
+A **MERGED** PR is terminal evidence and always completes its card. There is no
+current head left to demand check-runs for, so the gate verifies the merge commit
+(read back from the REST commits API) and records the approving reviews against the
+merged head, instead of treating the absent head as a failure. Required contexts
+read from the base branch are recorded for the audit trail but do not veto the
+merge — GitHub enforced them when it merged. A merged PR GitHub returns without a
+merge commit cannot be verified and is refused `missing`. The gate also tolerates a
+GraphQL **field** denial: a fine-grained PAT is commonly FORBIDDEN on classic
+`branchProtectionRule`, and `gh` exits non-zero on that one error even though the
+head/state/merge fields are in the payload. The payload is kept; the read is only
+treated as failed when the fields it needs are genuinely missing.
+
+Every receipt carries a `cause`: `checker` means the acceptance **read** failed
+(`auth`, `infra`, `stale`) and the card's work was never judged; `work` means the
+evidence itself was missing or failing (`missing`, `failure`, `pending`,
+`unverifiable_app`). A `checker` failure is an outage of the gate, not a defect in
+the card: `kanban_complete` says so plainly, the open run is stamped
+`infrastructure`, and the card's retry budget is not spent — the respawn guard spaces
+the retries instead of parking the card as `blocker_auth` on the word
+"authentication" in the recovery text.
+
 Acceptance reads run as the **assignee agent's** `gh` login — its `GH_TOKEN` /
 `GH_CONFIG_DIR` from the agent's own `.env`, never the ambient login of the
 process completing the card. On multi-agent hosts (one GitHub identity per
