@@ -289,10 +289,34 @@ async def _await_idle_phased(runner) -> bool:
             runner._scale_to_zero_status("draining", "restart phase: status clear failed")
 
 
+def _reload_phase_settings(runner) -> None:
+    """Re-read the phased/ordered flags and assign BOTH runner fields (§8, r1 I1). Never raises."""
+    try:
+        from gateway.restart_phases import load_phase_settings
+
+        settings = load_phase_settings()
+    except Exception:
+        logger.warning("Restart phase settings could not be re-read at request time; keeping the boot values",
+                       exc_info=True)
+        return
+    runner._restart_phase_settings = settings
+    runner._restart_phased = settings is not None
+    runner._restart_sessions_at = None
+
+
 def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
-    """Schedule the restart-when-idle task (idempotent). Admission stays open until ``stop()``."""
+    """Schedule the restart-when-idle task (idempotent). Admission stays open until ``stop()``.
+
+    The phase settings are re-read HERE, not only at boot (``run_runtime_init.py`` is the only
+    other reader): a config edit made between boot and the request — enabling or rolling back
+    ``agent.restart_ordered`` — must take effect without a restart. Both fields are reassigned,
+    because ``await_idle`` branches on ``runner._restart_phased`` and ``_update_runtime_status``
+    gates the publication on it, so updating only the settings object would leave the edit inert
+    until the next boot (§8, r1 I1).
+    """
     if runner._restart_task_started:
         return False
+    _reload_phase_settings(runner)
     runner._restart_requested = True
     runner._restart_detached = detached
     runner._restart_via_service = via_service

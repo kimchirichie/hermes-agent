@@ -118,12 +118,16 @@ def test_status_publishes_and_clears_phase(tmp_path, monkeypatch):
     from gateway import status
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _path, payload, _ = status._prepare_runtime_status_update(load_existing=False, restart_requested=True,
-                                                             restart_phase="board", restart_deadline_at=123.0)
+                                                             restart_phase="board", restart_deadline_at=123.0,
+                                                             restart_ordered=True)
     assert payload["restart_phase"] == "board" and payload["restart_deadline_at"] == 123.0
+    assert payload["restart_ordered"] is True  # the mode travels with the phase
     status._runtime_status_state = payload
     _, cleared, _ = status._prepare_runtime_status_update(restart_requested=False, restart_phase=None,
                                                           restart_deadline_at=None)
     assert "restart_phase" not in cleared and "restart_deadline_at" not in cleared and cleared["restart_requested"] is False
+    # "phase without mode" is never observable: clearing the phase clears the mode too.
+    assert "restart_ordered" not in cleared
 
 
 def test_soft_stop_waits_for_sessions_phase(monkeypatch):

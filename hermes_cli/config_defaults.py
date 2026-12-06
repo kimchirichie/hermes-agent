@@ -6,6 +6,8 @@ docs of config.yaml.
 
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
+from hermes_cli.config_defaults_restart import restart_defaults
+from hermes_cli.config_defaults_wake_word import WAKE_WORD_DEFAULTS
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 
 #: Image every container terminal backend (docker/modal/daytona, the singularity plugin) uses unless the
@@ -104,23 +106,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # inherit restart_drain_timeout's 0 (#82161, #132989). Clamped to the shutdown-watchdog
         # leash minus teardown headroom (~50s unless TimeoutStopSec is raised). 0 = opt out.
         "cron_drain_timeout": 30,
-        # In-band restart (/restart, SIGUSR1, `hermes update`) is "restart when idle": the gateway
-        # keeps serving (new turns, notices, delegation completions) and restarts at the first moment
-        # no work is in flight. Live work is never interrupted on a timer: each time this many seconds
-        # pass with work still running, a WARNING names every unit and the wait continues. Only a
-        # forced restart (`pause-for-update` with force) or SIGTERM stops live work.
-        "restart_after_turn_timeout": 1800,
-        # Phased graceful restart (default off: the restart waits as before). On: the kanban board
-        # stops first (no spawns, workers pause after the model request in flight), chat sessions
-        # wind down after, and ONE monotonic deadline ``restart_hard_deadline`` from the request is
-        # the absolute maximum: the stop starts ``restart_stop_reserve`` seconds early so the
-        # gateway is gone by then. ``restart_board_budget`` and ``restart_sessions_budget`` are
-        # sub-budgets of the same deadline, never additions to it.
-        "restart_phased": False,
-        "restart_hard_deadline": 600,
-        "restart_stop_reserve": 45,
-        "restart_board_budget": 360,
-        "restart_sessions_budget": 120,
+        # Graceful-restart budgets: phased + ordered (hermes_cli/config_defaults_restart.py).
+        **restart_defaults(),
         # Soft stop for chat turns while an in-band restart is pending: a gateway turn that sees
         # ``restart_requested`` in gateway_state.json finishes the tool call it is in and stops
         # before its next iteration instead of holding "restart when idle" open for a long tool
@@ -1244,38 +1231,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     # "Hey Hermes" hands-free wake word: always-on, on-device hotword detection that starts a fresh
     # voice session. Off by default; toggle with /wake.
-    "wake_word": {
-        "enabled": False,
-        "surface": "auto",  # eligible surface: "auto" (first claimant) | "cli" | "tui" | "gui"
-        "input_device": None,  # PortAudio input device index/name; null = process default
-        "capture": "auto",  # auto | local | client (desktop streams mic via wake.feed)
-        # auto: first platform-supported engine (openwakeword, sherpa, porcupine).
-        # Explicit choices stay pinned. Porcupine needs PORCUPINE_ACCESS_KEY.
-        "provider": "auto",
-        # sherpa: this IS the detected phrase; other engines: cosmetic label (detection is keyed by
-        # the model/keyword below)
-        "phrase": "hey hermes",
-        "sensitivity": 0.6,  # 0.0-1.0 threshold, consistent across engines (higher = stricter)
-        # openWakeWord/pyopen-wakeword only: consecutive over-threshold frames to fire (higher = fewer
-        # false triggers, more latency; 1 = single-frame)
-        "confirmation_frames": 3,
-        "start_new_session": True,  # fresh session on wake vs. continue the current one (detached-spawn: ok — a config key)
-        # sherpa only: listen for every wake-enabled profile's phrase and route to it
-        "profile_routing": True,
-        "openwakeword": {
-            # "hey_hermes" | built-in openWakeWord name ("hey_jarvis", "alexa", ...) | path to a
-            # custom .tflite model
-            "model": "hey_hermes",
-        },
-        "sherpa": {
-            # sherpa-onnx KWS model dir; empty = auto-download the small English zipformer
-            "model_dir": "",
-        },
-        "porcupine": {
-            # built-in keyword ("jarvis", "computer", ...) or path to a custom .ppn
-            "keyword": "jarvis",
-        },
-    },
+    "wake_word": WAKE_WORD_DEFAULTS,
 
     "human_delay": {"mode": "off", "min_ms": 800, "max_ms": 2500},
 

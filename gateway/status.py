@@ -55,103 +55,9 @@ _gateway_running_pid_cache: dict[tuple[str, bool, bool], tuple[float, tuple, Opt
 logger = logging.getLogger(__name__)
 
 
-class _RuntimeStatusWriter:
-    """Persist the latest complete status snapshot on one daemon thread.
-
-    Runtime status is diagnostic state, not an event log. While one write is
-    blocked in filesystem I/O, newer submissions replace the single pending
-    snapshot. This bounds memory and keeps every status producer off asyncio.
-    """
-
-    def __init__(self, write_fn: Optional[Callable[[Path, dict[str, Any]], None]] = None):
-        self._write_fn = write_fn
-        self._condition = threading.Condition()
-        self._pending: Optional[tuple[int, Path, dict[str, Any]]] = None
-        self._writing_generation = 0
-        self._submitted_generation = 0
-        self._completed_generation = 0
-        self._successful_generation = 0
-        self._last_error: Optional[BaseException] = None
-        self._failure_logged = False
-        self._thread: Optional[threading.Thread] = None
-
-    def submit(self, path: Path, payload: dict[str, Any]) -> int:
-        with self._condition:
-            self._submitted_generation += 1
-            generation = self._submitted_generation
-            self._pending = (generation, path, copy.deepcopy(payload))
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(
-                    target=self._run, daemon=True, name="gateway-runtime-status-writer")
-                self._thread.start()
-            self._condition.notify_all()
-            return generation
-
-    def wait(self, generation: int, timeout: Optional[float] = None) -> bool:
-        """Block until ``generation`` (or a later snapshot) is persisted; ``False`` on timeout/failure."""
-        deadline = None if timeout is None else time.monotonic() + max(timeout, 0.0)
-        with self._condition:
-            while (state := self.settled(generation)) is None:
-                if deadline is None:
-                    self._condition.wait()
-                    continue
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                self._condition.wait(timeout=remaining)
-            if not state and timeout is None and self._last_error is not None:
-                raise self._last_error
-            return state
-
-    def flush(self, timeout: float = 2.0) -> bool:
-        with self._condition:
-            generation = self._submitted_generation
-        return generation == 0 or self.wait(generation, timeout=timeout)
-
-    def settled(self, generation: int) -> Optional[bool]:
-        """``True`` once ``generation`` persisted, ``False`` once it can no longer, else ``None``."""
-        with self._condition:
-            if self._successful_generation >= generation:
-                return True
-            no_more_work = (
-                self._completed_generation >= generation
-                and self._writing_generation == 0
-                and self._pending is None
-            )
-            return False if no_more_work else None
-
-    def _run(self) -> None:
-        while True:
-            with self._condition:
-                while self._pending is None:
-                    self._condition.wait()
-                generation, path, payload = self._pending
-                self._pending = None
-                self._writing_generation = generation
-            error: Optional[BaseException] = None
-            try:
-                (self._write_fn or _write_json_file)(path, _merge_over_on_disk(path, payload))
-            except BaseException as exc:
-                error = exc
-            with self._condition:
-                self._writing_generation = 0
-                self._completed_generation = max(self._completed_generation, generation)
-                if error is None:
-                    self._successful_generation = max(self._successful_generation, generation)
-                    self._last_error = None
-                else:
-                    self._last_error = error
-                self._condition.notify_all()
-            if error is None:
-                if self._failure_logged:
-                    logger.info("Gateway runtime-status persistence recovered")
-                    self._failure_logged = False
-            elif not self._failure_logged:
-                logger.warning(
-                    "Failed to persist gateway runtime status; later updates will retry: %s", error)
-                self._failure_logged = True
-            else:
-                logger.debug("Failed to persist gateway runtime status: %s", error)
+# Re-exported: ``gateway/status_writer.py`` owns the writer class (this module's FILE_LINES
+# cap); importers keep using ``gateway.status``.
+from gateway.status_writer import _RuntimeStatusWriter
 
 
 _runtime_status_state_lock = threading.RLock()
@@ -1071,7 +977,7 @@ def _prepare_runtime_status_update(
     retrying_since: Any = _UNSET, served_profiles: Any = _UNSET, session_store: Any = _UNSET,
     parked_profiles: Any = _UNSET, multiplex_standalone_reason: Any = _UNSET,
     platform_metrics: Any = _UNSET,
-    restart_phase: Any = _UNSET, restart_deadline_at: Any = _UNSET,
+    restart_phase: Any = _UNSET, restart_deadline_at: Any = _UNSET, restart_ordered: Any = _UNSET,
     ingress_url: Any = _UNSET, listener_base: Any = _UNSET, clear_profile_platforms: bool = False,
     drop_profile_platforms: Optional[str] = None, keep_platforms: Iterable[str] = (),
     load_existing: bool = True, reload_existing: bool = False,
@@ -1106,6 +1012,7 @@ def _prepare_runtime_status_update(
             ("gateway_state", gateway_state, None), ("exit_reason", exit_reason, None),
             ("restart_requested", restart_requested, bool),
             ("restart_phase", restart_phase, None), ("restart_deadline_at", restart_deadline_at, None),
+            ("restart_ordered", restart_ordered, bool),
             ("active_agents", active_agents, parse_active_agents),
             ("active_work", active_work, lambda v: list(v) if v else None),
             ("served_profiles", served_profiles, lambda v: list(v or [])),
@@ -1117,6 +1024,11 @@ def _prepare_runtime_status_update(
         for key in ("restart_phase", "restart_deadline_at"):  # None clears (boot, failed request)
             if key in payload and payload[key] is None:
                 del payload[key]
+        if restart_phase is not _UNSET and restart_phase is None:
+            # "phase without mode" must never be observable: a cleared phase clears the mode too,
+            # so a leftover ``restart_ordered: true`` cannot survive a boot and key an agent-side
+            # checkpoint on a restart that no longer exists (§8 of the ordered-restart plan).
+            payload.pop("restart_ordered", None)
         if platform is not _UNSET:
             platform_payload = copy.deepcopy(payload["platforms"].get(platform, {}))
             if not isinstance(platform_payload, dict):
@@ -1186,15 +1098,9 @@ def read_runtime_status(path: Optional[Path] = None) -> Optional[dict[str, Any]]
     return _read_json_file(path or _get_runtime_status_path())
 
 
-def read_host_gateway_status() -> Optional[dict[str, Any]]:
-    """The serving gateway's ``gateway_state.json``, read from a process in ANY profile home.
-
-    One gateway serves every profile and publishes at the launch root, but a managed worker runs
-    with ``HERMES_HOME=<root>/profiles/<name>``, where :func:`read_runtime_status` finds no file.
-    A process that is the gateway itself (home == root) reads the same file either way.
-    """
-    from hermes_constants import get_default_hermes_root
-    return read_runtime_status(Path(get_default_hermes_root()) / _RUNTIME_STATUS_FILE)
+# Re-exported: ``gateway/status_host_record.py`` owns the host-level record (this module's
+# FILE_LINES cap); importers keep using ``gateway.status``.
+from gateway.status_host_record import host_runtime_status_path, read_host_gateway_status
 
 
 # Max age of a ``gateway_state.json`` snapshot before its liveness claim is suspect: an older record

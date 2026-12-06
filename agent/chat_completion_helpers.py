@@ -53,6 +53,7 @@ from agent.reasoning_summaries import (append_streamed_reasoning_detail, redact_
     separate_glued_reasoning_blocks, streamed_reasoning_detail_text)
 from agent.local_prompt_progress import prompt_progress, with_prompt_progress
 from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
+from agent.request_client_registry import _RequestClientRegistry
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from terminal_backends.lifecycle import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int
@@ -1029,83 +1030,6 @@ def direct_api_call(agent, api_kwargs: dict):
         if request_client is not None:
             agent._close_request_openai_client(request_client,
                 reason="request_complete" if succeeded else "request_error_cleanup")
-
-
-class _RequestClientRegistry:
-    """Per-request client / stream-handle registry shared by the request worker
-    and the stranger threads (interrupt loop, stale detector) that may abort it.
-
-    ``kind`` (``"openai"`` / ``"anthropic_messages"`` / ``"stream"``) routes
-    :meth:`close_once` (#67142). ``"stream"`` registers a stream handle: under the
-    MoA facade the singleton client has no per-request sockets, so interrupts
-    must close the stream object itself (#57354).
-
-    Thread-ownership rule (#29507): the owning worker pops + fully closes on its
-    way out. A *stranger* thread only aborts the sockets — never ``client.close()``
-    — avoiding the FD-recycling race where a just-closed TLS FD was reassigned to
-    ``kanban.db`` and the live SSL BIO wrote into the SQLite header. The abort
-    happens under the lock: once released the worker may cache the client and the
-    NEXT call check it out. Stream handles are safe to close from any thread.
-    """
-
-    def __init__(self, agent):
-        self.agent = agent
-        self.client = None
-        self.kind = "openai"
-        self.owner_tid = None
-        self.diag = None  # per-attempt stream diagnostics (streaming path)
-        self.lock = threading.Lock()
-
-    def set_client(self, client, *, kind: str = "openai"):
-        with self.lock:
-            self.client, self.kind, self.owner_tid = client, kind, threading.get_ident()
-        return client
-
-    @staticmethod
-    def _stream_close_callable(stream):
-        for owner in (stream, getattr(stream, "response", None)):
-            close = getattr(owner, "close", None)
-            if callable(close):
-                return close
-        return None
-
-    def set_stream_handle(self, stream):
-        return stream if self._stream_close_callable(stream) is None else self.set_client(stream, kind="stream")
-
-    def _close_stream_handle(self, stream, reason: str) -> None:
-        close = self._stream_close_callable(stream)
-        if close is None:
-            return
-        try:
-            close()
-            logger.info("Streaming response handle closed (%s)", reason)
-        except Exception as exc:
-            logger.debug("Streaming response handle close failed (%s): %s", reason, exc)
-
-    def close_once(self, reason: str) -> None:
-        with self.lock:
-            request_client, request_kind, owner_tid = self.client, self.kind, self.owner_tid
-            stranger_thread = (
-                request_kind != "stream"
-                and request_client is not None
-                and owner_tid is not None
-                and owner_tid != threading.get_ident()
-            )
-            if stranger_thread:
-                abort = (self.agent._abort_request_anthropic_client if request_kind == "anthropic_messages"
-                         else self.agent._abort_request_openai_client)
-                abort(request_client, reason=reason)
-                return
-            self.client = None
-            self.owner_tid = None
-        if request_client is None:
-            return
-        if request_kind == "stream":
-            self._close_stream_handle(request_client, reason)
-        elif request_kind == "anthropic_messages":
-            self.agent._close_request_anthropic_client(request_client, reason=reason)
-        else:
-            self.agent._close_request_openai_client(request_client, reason=reason)
 
 
 # Silence budget for high-or-above reasoning effort on a Codex request. GPT-5-family models at
@@ -2636,6 +2560,10 @@ class _StreamingCall(StreamingWaitMonitor):
         self.on_first_delta = on_first_delta
         self.worker = None  # request thread; None in inline mode
         self.result: dict[str, Any] = {"response": None, "error": None, "partial_tool_names": []}
+        # The ordered restart pause (``agent.restart_ordered``): set by the monitor's dynamic
+        # deadline check and raised by ``run()``, bypassing ``_partial_stream_stub``.
+        self._abandon_error = None
+        self._restart_pause_attempt = 0
         self.clients = _RequestClientRegistry(agent)
         # Request-local cancel flag: the worker recognizes its own interrupt
         # force-close (RemoteProtocolError) and exits instead of retrying (#6600).
@@ -2650,7 +2578,7 @@ class _StreamingCall(StreamingWaitMonitor):
         # detector (``_resolve_stale_timeout``); None until resolved.
         self._stream_stale_timeout = None
         self.stream_attempt_lock = threading.Lock()
-        self.stream_attempt_state: dict[str, Any] = {"current": 0, "cancelled": set(), "discarded_chunks": 0, "discarded_bytes": 0}
+        self.stream_attempt_state: dict[str, Any] = {"current": 0, "started_at": None, "cancelled": set(), "discarded_chunks": 0, "discarded_bytes": 0}
         self._stale_counted_attempts: set[int] = set()  # breaker counts each attempt once
         self.managed_stream_holder = {"stream": None}
         # Per-attempt: single-writer token, request-local client, raw HTTP response (chat wire).
@@ -2702,6 +2630,7 @@ class _StreamingCall(StreamingWaitMonitor):
     def _start_stream_attempt(self) -> int:
         with self.stream_attempt_lock:
             self.stream_attempt_state["current"] += 1
+            self.stream_attempt_state["started_at"] = time.time()  # the restart-pause cap's anchor
             attempt_id = int(self.stream_attempt_state["current"])
         # Attempt-local: a dead attempt's prompt progress must not mask the next load notice, and
         # its tool name (died before any text) must not label a later partial stub or retry.
@@ -3487,11 +3416,32 @@ class _StreamingCall(StreamingWaitMonitor):
             diagnostic=True,
         )
 
+    def _restart_pause_error_before_retry(self):
+        """The ``RestartPauseError`` this retry must not take, else None (checkpoint 3b).
+
+        Keys on ``agent.restart_ordered`` (the published record's mode), so with the flag off —
+        or a stale phase past its deadline — this costs one file stat and returns None, which is
+        today's code path. Never raises.
+        """
+        try:
+            from agent.restart_soft_stop import pause_error
+            return pause_error(self.agent)
+        except Exception:
+            logger.debug("restart-pause retry check failed", exc_info=True)
+            return None
+
     def _handle_stream_error(self, e: Exception, attempt: int, max_retries: int) -> bool:
         """Classify a failed attempt: True = retry; False = stop with
         ``result["error"]`` set (unless our own interrupt force-closed the
         socket). Runs inside the ``except`` so ``logger.exception`` works."""
         import httpx as _httpx
+        # The ordered restart's pause: never retried, never classified as transient, never rotated
+        # or failed over. Set the error and stop the attempt cycle (plan §4.2).
+        from agent.restart_soft_stop import RestartPauseError
+        if isinstance(e, RestartPauseError):
+            logger.info("Streaming attempt %s paused for a gateway restart; not retrying.", attempt)
+            self.result["error"] = e
+            return False
         # Our own interrupt force-close: no retry/fallback/"reconnecting" (the
         # poll loop raises InterruptedError).
         if self._request_cancelled["value"]:
@@ -3658,6 +3608,16 @@ class _StreamingCall(StreamingWaitMonitor):
                 if self.agent._interrupt_requested:
                     self._cancel_current_stream_attempt("interrupt_before_stream_retry")
                     raise InterruptedError("Agent interrupted before stream retry")
+                # Checkpoint 3b: a live ordered restart phase ends the retry cycle BEFORE attempt 2
+                # opens. Set-and-return (the ``except InterruptedError`` shape below) rather than
+                # raise: this line sits OUTSIDE the inner try, so a raise would die on the worker
+                # thread with ``result`` unset — outcome ``None`` (r2 K3, RAN). Attempt 0 is left to
+                # checkpoint 1 (``begin_iteration``), which pauses before the first provider call.
+                _restart_pause = self._restart_pause_error_before_retry() if _stream_attempt else None
+                if _restart_pause is not None:
+                    self._cancel_current_stream_attempt("restart_pause_before_retry")
+                    self.result["error"] = _restart_pause
+                    return
                 try:
                     self.result["response"] = _with_stream_emitters(
                         self.agent, lambda: self._call_wire(stream_attempt_id))
@@ -3888,8 +3848,21 @@ class _StreamingCall(StreamingWaitMonitor):
             # Same bounded Relay join as /stop (#81521), before the retry opens a new scope.
             _join_worker_for_relay_teardown(self.worker, label="Abandoned streaming")
             error, response = self._abandon_error, None
+            from agent.restart_soft_stop import RestartPauseError
+            if isinstance(error, RestartPauseError):
+                # A deliberate stop, not an undelivered stream failure: skip
+                # ``_forget_invisible_deltas`` (it would log the pause as a lost stream and reset
+                # delivery tracking the pause does not use). The partial text is dropped with the
+                # attempt: this card is being parked, so a continuation stub must never seed.
+                raise error
             self._forget_invisible_deltas(error)  # nothing visible: retry, not a stub
         if error is not None:
+            from agent.restart_soft_stop import RestartPauseError
+            if isinstance(error, RestartPauseError):
+                # Checkpoint 3b's set-and-return error, whatever ``deltas_were_sent`` says: a pause
+                # bypasses ``_partial_stream_stub`` so the turn learns it paused instead of being
+                # told to continue from partial text on a card that is being parked (r2 M6/K3).
+                raise error
             if self.deltas_were_sent["yes"]:
                 return self._partial_stream_stub(error)
             raise error

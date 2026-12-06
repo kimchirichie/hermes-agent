@@ -231,7 +231,7 @@ def scan_sessions(root: Path, now: float, previous_ids: set[str]) -> dict[str, A
     path = root / "sessions" / "sessions.json"
     result: dict[str, Any] = {"pending": 0, "stale": 0, "pending_ids": [], "resumed": 0, "error": None}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return result
     except (OSError, ValueError) as exc:
@@ -266,7 +266,7 @@ def scan_cron(root: Path, since: int) -> list[dict[str, str]]:
     casualties: list[dict[str, str]] = []
     for resolved, path in sorted(paths.items()):
         try:
-            payload = json.loads(resolved.read_text(encoding="utf-8"))
+            payload = json.loads(resolved.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
         jobs = payload.get("jobs", []) if isinstance(payload, dict) else payload
@@ -357,7 +357,7 @@ def run(*, board: str = "all", dry_run: bool = False, lookback_hours: float = DE
     changed = [a for res in per_board for a in (res["would_resume"] if dry_run else res["resumed"])]
     interrupted = len(changed) + sum(waiting.values()) + sum(len(r["already_ok"]) for r in per_board)
     try:
-        previous = set(json.loads(result_path.read_text(encoding="utf-8")).get("sessions", {}).get("pending_ids", []))
+        previous = set(json.loads(result_path.read_text(encoding="utf-8-sig")).get("sessions", {}).get("pending_ids", []))
     except (OSError, ValueError):
         previous = set()
     result: dict[str, Any] = {

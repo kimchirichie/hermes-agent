@@ -320,14 +320,19 @@ classifies it. All of them call the same pair:
    "codex_responses"` does not use `chat_completion_stream_monitor.py`: it streams through
    `relay_llm.stream` inside `run_codex_stream`, with its own attempt loop
    (`agent/codex_runtime.py:1437`) and its own interrupt check at `:1440-1441`. **Change:** add the
-   pause check beside that interrupt check and **raise** the same `RestartPauseError`; here raising
-   is correct, unlike 3b, because `run_codex_stream` is called on the caller's thread through
-   `_stream_codex_passthrough` → `perform_api_call` (`agent/chat_completion_helpers.py:2439-2447`),
-   not on the `_call` worker thread — the exception reaches `_run_api_retry_loop`'s
-   `except Exception as api_error` (`agent/conversation_loop.py:1621-1626`) and the turn-level
-   checkpoint 3 pauses. (The non-streaming sibling `_NonStreamRequest.run()` raises
-   `result["error"]` the same way at `agent/chat_completion_nonstream.py:314-315`, so a
-   `RestartPauseError` set into that result also surfaces correctly.)
+   pause check beside that interrupt check and **raise** the same `RestartPauseError`. The thread
+   this runs on (corrected at implementation — r3 reviewer note 2): `run_codex_stream` is reached
+   through `_stream_codex_passthrough` → `agent._interruptible_api_call` →
+   `interruptible_api_call` → `_NonStreamRequest(agent, api_kwargs).run()`
+   (`agent/chat_completion_helpers.py:1250-1263`), so the call runs on that request's **worker
+   thread**, not on the caller's. Raising is still the right shape there — unlike checkpoint 3b —
+   because `_NonStreamRequest._call`'s `except Exception` stores the error in
+   `result["error"]` (`agent/chat_completion_nonstream.py:76-92`) and `run()` re-raises it on the
+   caller's thread (`:314-315`), which is what reaches `_run_api_retry_loop`'s
+   `except Exception as api_error` (`agent/conversation_loop.py:1621-1626`) and lets the
+   turn-level checkpoint 3 pause. The `direct_api_call` inline path (cron, delegated children)
+   re-raises on the caller's thread directly. Either way a codex turn pauses instead of opening
+   attempt 2.
    **Explicitly excluded:** one in-flight codex *attempt* is not
    bounded by this plan, because nothing in that path owns a per-attempt clock (there is no
    `StreamLifetime` in `codex_runtime.py`). A codex attempt that never returns is therefore ended
@@ -660,11 +665,11 @@ deleted after claim), and keep the old assertion for flag-off.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `agent.restart_ordered` | **false** | Master flag for this plan: ordered phases, bounded request completion, admission closure, resume sweep. Env `HERMES_RESTART_ORDERED`. |
+| `agent.restart_ordered` | **false** | Master flag for this plan: ordered phases, bounded request completion, admission closure, resume sweep. Env `HERMES_RESTART_ORDERED`. **Shipped in step 1.** |
 | `agent.restart_phased` | false (live: true) | Existing flag. Stays the prerequisite: `restart_ordered` implies the phased machinery; with `restart_ordered: false` and `restart_phased: true` the gateway behaves exactly as it does today. |
-| `agent.restart_request_completion_cap` | 120 | Seconds one in-flight provider request may take after the pause is requested, counted from the call's own start and clamped by `restart_deadline_at`. Applied by the monitor's dynamic check, never through `resolve_stream_max_lifetime`. |
+| `agent.restart_request_completion_cap` | 120 | Seconds one in-flight provider request may take after the pause is requested, counted from the call's own start and clamped by `restart_deadline_at`. Applied by the monitor's dynamic check, never through `resolve_stream_max_lifetime`. Env `HERMES_RESTART_REQUEST_COMPLETION_CAP`. **Shipped in step 1.** |
 | `agent.restart_board_budget` | 360 | Phase 1 hard budget (unchanged default). |
-| `agent.restart_sessions_budget` | 90 | Phase 2 budget, now actually enforced. |
+| `agent.restart_sessions_budget` | 90 | Phase 2 budget, now actually enforced (default raised from 120 in step 1). |
 | `agent.restart_hard_deadline` / `agent.restart_stop_reserve` | 600 / 45 | Unchanged; force at 555 s. |
 | `agent.restart_voice_intent_max_age` | 43200 | Seconds a `voice_last_session.json` record may be old and still produce a resume intent. |
 

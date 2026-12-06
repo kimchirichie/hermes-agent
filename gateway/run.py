@@ -3103,28 +3103,15 @@ _AUTO_RESET_CONTEXT_NOTES = {
 
 
 def _write_runtime_status_quiet(**fields: Any) -> None:
-    """Best-effort status publication; persistence must never abort or block the caller."""
-    try:
-        from gateway.status import publish_runtime_status
-        publish_runtime_status(**fields)
-    except Exception:
-        pass
+    """Re-exported: ``gateway/run_status_quiet.py`` owns this (this module's FILE_LINES cap)."""
+    from gateway.run_status_quiet import _write_runtime_status_quiet as _impl
+    _impl(**fields)
 
 
 def _command_origin_for_source(source: Any) -> Optional[dict]:
-    """Delivery origin for a shared CLI/gateway command so its job replies to this chat/thread."""
-    try:
-        platform = getattr(source.platform, "value", None) or str(getattr(source, "platform", "") or "")
-        chat_id = getattr(source, "chat_id", None)
-        if platform and chat_id:
-            return {
-                "platform": platform,
-                "chat_id": str(chat_id),
-                "chat_name": getattr(source, "chat_name", None),
-                "thread_id": getattr(source, "thread_id", None)}
-    except Exception:
-        pass
-    return None
+    """Re-exported: ``gateway/run_command_origin.py`` owns this (this module's FILE_LINES cap)."""
+    from gateway.run_command_origin import _command_origin_for_source as _impl
+    return _impl(source)
 
 
 def _builtin_adapter_import(module: str, adapter_name: str, requirement: str):
@@ -3189,6 +3176,7 @@ class GatewayRunner(
     _restart_phased: bool = False
     _restart_deadline_at: Optional[float] = None  # monotonic; set once per request by restart_phases
     _restart_phase_settings: Any = None
+    _restart_sessions_at: Optional[float] = None  # monotonic entry of the sessions phase (ordered only)
     _restart_task_started: bool = False
     _restart_detached: bool = False
     _restart_via_service: bool = False
@@ -3488,12 +3476,8 @@ class GatewayRunner(
         active_work = self._describe_active_work() if gateway_state == "draining" else None
         phase_fields = {}
         if self._restart_phased:
-            import time as _time
-            deadline = self._restart_deadline_at
-            phase_fields = {
-                "restart_phase": getattr(self, "_restart_phase", None),
-                "restart_deadline_at": None if deadline is None else round(_time.time() + deadline - _time.monotonic(), 1),
-            }
+            from gateway.restart_phases import published_phase_fields
+            phase_fields = published_phase_fields(self)
         _write_runtime_status_quiet(
             gateway_state=gateway_state, exit_reason=exit_reason,
             restart_requested=self._restart_requested, active_agents=self._active_work_count(),
@@ -3509,7 +3493,6 @@ class GatewayRunner(
         return {k: a for k, a in self._running_agent_items() if a is not _AGENT_PENDING_SENTINEL}
 
     # ---- Tunables consumed by the run_* mixins (kept on the class: tests and plugins patch them) ----
-
     # Per-session pending follow-up cap for busy_input_mode=queue (and paths sharing that entry point):
     # a stuck agent + rapid-fire user must not grow the overflow list unboundedly.
     _BUSY_QUEUE_MAX_PENDING = 32
