@@ -36,6 +36,12 @@ _RESPAWN_BLOCKER_RE = re.compile(
 # Within this window a completed run counts as "recent proof"; don't re-spawn.
 _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 
+# A ``last_failure_error`` stamped by the PR-acceptance gate when the READ itself failed
+# (auth/infra/stale). That text names gh authentication, which ``_RESPAWN_BLOCKER_RE``
+# would read as the card's own quota wall; the card's work was never judged, so it must
+# retry on the infrastructure schedule instead of parking forever (t_0a204f22).
+_PR_ACCEPTANCE_CHECKER_RE = re.compile(r"^PR acceptance (?:auth|infra|stale):", re.IGNORECASE)
+
 # Within this window a GitHub PR URL in a comment blocks re-spawn.
 _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
 
@@ -106,6 +112,22 @@ def check_respawn_guard(
         # Cooldown elapsed — return early so blocker_auth doesn't catch the
         # stamped rate-limit text; this path intentionally retries forever
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
+        return None
+
+    # 1b. A PR-acceptance CHECKER failure (auth/infra/stale) is an outage of the gate,
+    #     not a verdict on the card. Its recovery text mentions gh "authentication",
+    #     which blocker_auth would otherwise read as the card's own quota wall and park
+    #     it forever (t_0a204f22). Space the retries like infrastructure and never count
+    #     them against the breaker. The stamp is durable (cleared only by unblock /
+    #     complete / reassign), so this survives the run metadata being replaced.
+    stamp = _kb._lossy_text(row["last_failure_error"]) or ""
+    if _PR_ACCEPTANCE_CHECKER_RE.match(stamp):
+        if rl_cooldown <= 0:
+            return None
+        ended = latest_run["ended_at"] if latest_run is not None else None
+        ended = _kb._to_epoch(ended) if ended is not None else None
+        if ended is not None and (now - ended) < rl_cooldown:
+            return "infrastructure_cooldown"
         return None
 
     # 2. Quota / auth blocker: retrying immediately will not help.  The text
