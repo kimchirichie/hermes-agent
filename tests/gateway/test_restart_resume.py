@@ -239,12 +239,23 @@ def test_wiring_recovery_runs_before_the_dispatcher_and_only_with_the_flag():
 
 
 def test_shutdown_forces_handoff_only_when_phased():
+    """The shutdown's park moved into ``restart_phases.park_at_stop`` (run_shutdown's FILE_LINES cap).
+
+    The contract is unchanged: no voice marker, and ``FORCE_HANDOFF`` is written only on the phased
+    path — the flag-off shutdown still calls ``park_owned_runs_best_effort(reason)`` bare.
+    """
     import inspect
-    from gateway import run_shutdown
+    from gateway import restart_phases, run_shutdown
+
     src = inspect.getsource(run_shutdown)
     assert "write_resume_intent" not in src
-    assert "handoff=FORCE_HANDOFF" in src
+    # run_shutdown delegates the phased branch and keeps the bare call for the flag-off branch.
+    assert "from gateway.restart_phases import park_at_stop" in src
     assert "return park_owned_runs_best_effort(reason)\n" in src
+    park_src = inspect.getsource(restart_phases.park_at_stop)
+    assert "handoff=FORCE_HANDOFF" in park_src
+    # Ordered-only extras: the stop's journal line and the foreign-safe park.
+    assert 'journal.write("force"' in park_src and "park_all_running" in park_src
 
 
 def test_count_handoff_missing_reads_interrupted_events(state):

@@ -1740,24 +1740,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         def _park() -> list:
             from hermes_cli.kanban_shutdown_park import park_owned_runs_best_effort
             reason = "gateway restart" if self._restart_requested else "gateway shutdown"
-            ordered = bool(getattr(getattr(self, "_restart_phase_settings", None), "ordered", False))
-            if ordered:
-                # §10: the stop's own journal line, carrying the id the request minted. Written
-                # before the park so a process that dies mid-park still leaves the artifact §7.2
-                # settles against.
-                from gateway import restart_journal
-                restart_journal.write("force", getattr(self, "_restart_restart_id", None),
-                                      reason=reason, phase=getattr(self, "_restart_phase", None))
             if getattr(self, "_restart_phased", False):
-                from gateway.restart_phases import FORCE_HANDOFF
-                if ordered:
-                    # §4.4 Change 4 at the stop too: park only what this process can signal; a
-                    # foreign card is logged and left `running` so boot keeps it `left_alone`.
-                    from hermes_cli.kanban_shutdown_park import park_all_running, signal_parked
-                    result = park_all_running(reason, handoff=FORCE_HANDOFF)
-                    signal_parked(result["parked"])
-                    return result["parked"]
-                return park_owned_runs_best_effort(reason, handoff=FORCE_HANDOFF)
+                from gateway.restart_phases import park_at_stop
+                return park_at_stop(self, reason)
             return park_owned_runs_best_effort(reason)
 
         def _run() -> None:

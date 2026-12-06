@@ -334,6 +334,34 @@ def _journal():
         return None
 
 
+def park_at_stop(runner, reason: str) -> list[dict]:
+    """The shutdown's kanban park for a phased restart, shared by ``run_shutdown``.
+
+    Flag off (``restart_phased`` on, ``restart_ordered`` off) is today's path byte-for-byte: one
+    ``park_owned_runs_best_effort`` call with ``FORCE_HANDOFF``.
+
+    Under ``agent.restart_ordered``: the stop's own journal ``force`` line first (so a process that
+    dies mid-park still leaves the artifact §7.2 settles against), then ``park_all_running`` — the
+    same §4.4 Change 4 rule the board budget uses, so a card whose live worker this process cannot
+    signal is logged and left ``running`` rather than parked into a respawn beside it.
+    """
+    from hermes_cli.kanban_shutdown_park import park_owned_runs_best_effort
+    if not _ordered(runner):
+        return park_owned_runs_best_effort(reason, handoff=FORCE_HANDOFF)
+    journal = _journal()
+    if journal is not None:
+        journal.write("force", getattr(runner, "_restart_restart_id", None), reason=reason,
+                      phase=getattr(runner, "_restart_phase", None))
+    from hermes_cli.kanban_shutdown_park import park_all_running, signal_parked
+    try:
+        result = park_all_running(reason, handoff=FORCE_HANDOFF)
+    except Exception as exc:  # a parking failure must never block a shutdown
+        logger.warning("kanban park: stop-time park skipped (%s)", exc, exc_info=True)
+        return []
+    signal_parked(result["parked"])
+    return result["parked"]
+
+
 def _foreign_hold(runner, now: float) -> dict:
     """The foreign workers still live at this tick — the reason phase 1 cannot end early (§4.4.4).
 
