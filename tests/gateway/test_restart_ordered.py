@@ -219,6 +219,60 @@ def test_flag_off_keeps_the_publish_then_park_order(board):
     assert board.order == ["park"]
 
 
+# ── §5: ordered republishes every tick, not only on a phase change ─────────────────────────
+
+def _counting(runner):
+    """Record every publish: (monotonic tick time is not visible here, so count and phase)."""
+    calls = []
+    runner._scale_to_zero_status = lambda *a, **k: calls.append(runner._restart_phase)
+    return calls
+
+
+def test_ordered_republishes_on_a_no_change_tick(board):
+    """The board phase can last 360 s with no other status writer; a worker's snapshot must not
+    go stale under the 120 s TTL while the ordered deadline is live (§5, l.478)."""
+    runner = _ordered(make_restart_runner()[0])
+    runner._restart_anchor_at = 100.0
+    runner._restart_deadline_at = 700.0
+    board.live = 1  # stays in the board phase
+    calls = _counting(runner)
+    assert rp.tick(runner, 100.0) == rp.BOARD
+    assert calls == [rp.BOARD]  # the phase change publishes once
+    assert rp.tick(runner, 100.5) == rp.BOARD
+    assert calls == [rp.BOARD]  # throttled: no second write inside 1 s
+    assert rp.tick(runner, 101.1) == rp.BOARD
+    assert calls == [rp.BOARD, rp.BOARD]  # a no-change tick republished
+    assert runner._restart_status_published_at == 101.1
+
+
+def test_flag_off_does_not_republish_on_a_no_change_tick(board):
+    """Control: flag off writes only on a phase change, as today."""
+    runner = _flag_off(make_restart_runner()[0], deadline=600, reserve=45, board=360, sessions=90)
+    runner._restart_anchor_at = 100.0
+    runner._restart_deadline_at = 700.0
+    board.live = 1
+    calls = _counting(runner)
+    assert rp.tick(runner, 100.0) == rp.BOARD
+    assert rp.tick(runner, 101.0) == rp.BOARD
+    assert rp.tick(runner, 110.0) == rp.BOARD
+    assert calls == [rp.BOARD], f"flag off republished: {calls}"
+    assert getattr(runner, "_restart_status_published_at", None) is None
+
+
+def test_a_new_request_republishes_on_its_first_tick_after_clear(board):
+    """``clear_request`` drops the stamp, so a second restart publishes from its first tick."""
+    runner = _ordered(make_restart_runner()[0])
+    runner._restart_anchor_at = 100.0
+    runner._restart_deadline_at = 700.0
+    board.live = 1
+    calls = _counting(runner)
+    rp.tick(runner, 100.0)
+    rp.clear_request(runner)
+    assert runner._restart_status_published_at is None
+    rp.tick(runner, 500.0)
+    assert calls == [rp.BOARD, rp.BOARD]
+
+
 # ── §4.3: the straggler park keeps the worker's own handoff ────────────────────────────────
 
 @pytest.fixture

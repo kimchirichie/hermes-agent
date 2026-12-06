@@ -97,19 +97,46 @@ def test_an_unknown_phase_or_missing_deadline_is_not_honoured(home):
 
 
 def test_pause_surface_splits_chat_from_kanban(home, monkeypatch):
-    """r3 reviewer note 1: the same record consumes differently per surface."""
-    _publish(home)
+    """r3 reviewer note 1: the same record consumes differently per surface.
+
+    Chat is paused only once the board is quiet (``sessions``/``force``); during ``board`` a chat
+    turn keeps working, exactly as the step-boundary soft stop already did.
+    """
+    _publish(home, phase="board")
+    assert rss.pause_surface(_chat_agent(eligible=True)) is None  # board: chat keeps working
+    _publish(home, phase="sessions")
     assert rss.pause_surface(_chat_agent(eligible=True)) == rss.SURFACE_CHAT
     assert rss.pause_surface(_chat_agent(eligible=False)) is None  # cron/delegation/api_server
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t1")
     monkeypatch.setattr("tools.kanban_tools._is_dispatcher_owned_worker", lambda: True)
     assert rss.pause_surface(_chat_agent(eligible=False)) == rss.SURFACE_KANBAN
+    _publish(home, phase="board")
+    assert rss.pause_surface(_chat_agent(eligible=False)) == rss.SURFACE_KANBAN  # kanban: every phase
     monkeypatch.setattr("tools.kanban_tools._is_dispatcher_owned_worker", lambda: False)
     assert rss.pause_surface(_chat_agent(eligible=False)) is None  # a delegate child
 
 
+def test_a_board_phase_chat_turn_is_not_soft_stopped(home, monkeypatch):
+    """§1/§5: sessions pause only after the board is quiet. In the ``board`` phase a chat turn is
+    not paused by checkpoint 3, 3b, the codex retry or the 120 s monitor cap; ``sessions`` pauses
+    it. Kanban workers are unaffected (they pause in every phase)."""
+    _publish(home, phase="board")
+    agent = _chat_agent(eligible=True)
+    assert rss.pause_surface(agent) is None
+    assert rss.pause_error(agent) is None
+    assert rss.restart_pause_bound(agent, time.time()) is None
+    assert rss.pause_deadline_reached(agent, time.time() - 600) is False
+    # The step-boundary soft stop agrees: board does not stop a chat turn.
+    assert rss.soft_stop_requested(agent) is False
+    _publish(home, phase="force")
+    assert rss.pause_surface(agent) == rss.SURFACE_CHAT
+    assert isinstance(rss.pause_error(agent), rss.RestartPauseError)
+    _publish(home, phase="sessions")
+    assert rss.pause_surface(agent) == rss.SURFACE_CHAT
+
+
 def test_the_pause_bound_is_the_minimum_of_the_deadline_and_the_cap(home, monkeypatch):
-    _publish(home, deadline_in=600.0)
+    _publish(home, phase="sessions", deadline_in=600.0)
     monkeypatch.setenv("HERMES_RESTART_REQUEST_COMPLETION_CAP", "2")
     agent = _chat_agent()
     started = time.time()
@@ -120,11 +147,11 @@ def test_the_pause_bound_is_the_minimum_of_the_deadline_and_the_cap(home, monkey
     # The restart's own deadline always wins when it is nearer (and the phase stays honoured:
     # a deadline inside the 5 s margin is treated as no restart at all, §5).
     monkeypatch.setenv("HERMES_RESTART_REQUEST_COMPLETION_CAP", "120")
-    _publish(home, deadline_in=10.0)
+    _publish(home, phase="sessions", deadline_in=10.0)
     assert rss.restart_pause_bound(agent, started) == pytest.approx(
         rss.restart_record().deadline_at, abs=0.01)
     # A deadline inside the margin is not honoured at all: no pause fires.
-    _publish(home, deadline_in=1.0)
+    _publish(home, phase="sessions", deadline_in=1.0)
     assert rss.restart_pause_bound(agent, started) is None
 
 
@@ -201,7 +228,7 @@ def test_the_dynamic_deadline_aborts_one_call_and_opens_no_second_connection(hom
     from agent import restart_soft_stop as rss_mod
 
     monkeypatch.setenv("HERMES_RESTART_REQUEST_COMPLETION_CAP", "2")
-    _publish(home)
+    _publish(home, phase="sessions")  # chat pauses once the board is quiet (§1/§5)
     agent = _hanging_stream_agent(base_url)
     release = threading.Event()
 
@@ -314,7 +341,7 @@ def test_the_pause_does_not_run_the_invisible_delta_reset(home):
 def test_the_retry_boundary_pauses_instead_of_opening_attempt_two(home, monkeypatch):
     """§9: under a published ordered phase a failing attempt does not start attempt 2."""
     monkeypatch.setenv("HERMES_STREAM_RETRIES", "2")
-    _publish(home)
+    _publish(home, phase="sessions")
     agent = _hanging_stream_agent("https://api.example.com/v1")
     calls = []
 
@@ -373,7 +400,7 @@ def _handle_api_error(agent, api_error, messages=None, history=None):
 def test_a_chat_turn_pauses_as_a_soft_stop_not_a_kanban_pause(home, monkeypatch):
     """r3 reviewer note 1: a chat turn exits ``soft_stop_restart_pending`` so the gateway writes
     ``resume_pending`` — NOT ``kanban_restart_pause``."""
-    _publish(home)
+    _publish(home, phase="sessions")
     agent = _chat_agent(eligible=True)
     agent._persist_session = lambda *a, **k: None
     agent.clear_interrupt = lambda **k: True
@@ -399,7 +426,7 @@ async def test_a_chat_turn_that_hits_the_dynamic_deadline_writes_resume_pending(
     from gateway.session import AsyncSessionStore, SessionSource, SessionStore
 
     monkeypatch.setenv("HERMES_RESTART_REQUEST_COMPLETION_CAP", "2")
-    _publish(home)
+    _publish(home, phase="sessions")
     agent = _hanging_stream_agent("https://api.example.com/v1")
     release = threading.Event()
 
@@ -509,7 +536,7 @@ def test_codex_retry_boundary_raises_the_pause_through_the_nonstream_request(hom
     from agent import codex_runtime
     from agent.chat_completion_nonstream import _NonStreamRequest
 
-    _publish(home)
+    _publish(home, phase="sessions")
     agent = _chat_agent()
     agent.api_mode = "codex_responses"
     agent._compute_non_stream_stale_timeout = lambda kwargs: 30.0

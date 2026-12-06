@@ -61,15 +61,17 @@ def _reset_record_cache():
     rss._RECORD_CACHE.update(key=None, fields=None, at=0.0)
 
 
-def _publish_ordered(home, phase="board", deadline_in=60.0, ordered=True, requested=True):
+def _publish_ordered(home, phase="board", deadline_in=60.0, ordered=True, requested=True,
+                     updated_age_s=0.0):
     """An ordered-restart snapshot: the mode travels with the phase, as ``_update_runtime_status``
-    publishes it. ``deadline_in`` is seconds from now (negative = a stale, past deadline)."""
+    publishes it. ``deadline_in`` is seconds from now (negative = a stale, past deadline);
+    ``updated_age_s`` backdates ``updated_at`` past the 120 s runtime-status TTL."""
     rec = {
         "restart_requested": requested,
         "restart_ordered": ordered,
         "restart_phase": phase,
         "restart_deadline_at": round(time.time() + deadline_in, 1),
-        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - updated_age_s)),
     }
     (home / "gateway_state.json").write_text(json.dumps(rec))
     _reset_record_cache()
@@ -154,6 +156,42 @@ def test_no_pause_without_a_phase_so_flag_off_is_inert(worker):
     assert krp.pause_after_response(object(), state) is False
     assert state.interrupted is False
     assert _card(worker.tid)[0]["status"] == "running"
+
+
+def test_ordered_latch_keys_on_the_deadline_not_the_120s_freshness(worker):
+    """§5/§8: under ``restart_ordered`` the latch is the published record's deadline bound.
+
+    A snapshot older than the 120 s runtime-status TTL must NOT disable checkpoints 1/2 while the
+    ordered deadline is still live: the board phase alone can last 360 s, so freshness would let a
+    worker open a new provider call (checkpoint 1) and run the tool calls of a completed response
+    (checkpoint 2) after the pause was decided.
+    """
+    _publish_ordered(worker.home, phase="board", deadline_in=300.0, updated_age_s=130.0)
+    from agent import restart_soft_stop as rss
+    assert rss.restart_record().honoured is True          # deadline bound holds
+    assert rss.restart_pending() is False                 # the old expression's freshness check
+    assert krp.pause_requested() is True
+
+    # Checkpoint 2: the completed response's tool calls do not run.
+    state = SimpleNamespace(messages=[], interrupted=False, _turn_exit_reason="unknown")
+    assert krp.pause_after_response(object(), state) is True
+    assert state.interrupted is True and state._turn_exit_reason == krp.EXIT_REASON
+    assert _card(worker.tid)[1]["outcome"] == "interrupted"
+
+
+def test_flag_off_latch_keeps_the_120s_freshness_check(worker):
+    """Control: with ``restart_ordered`` off, a stale snapshot is today's no-pause."""
+    _publish_ordered(worker.home, phase="board", deadline_in=300.0, ordered=False, updated_age_s=130.0)
+    assert krp.pause_requested() is False
+    state = SimpleNamespace(messages=[], interrupted=False, _turn_exit_reason="unknown")
+    assert krp.pause_after_response(object(), state) is False
+    assert _card(worker.tid)[0]["status"] == "running"
+
+
+def test_ordered_latch_still_drops_a_deadline_in_the_past(worker):
+    """§5: a phase left behind by a dead gateway must not pause a worker forever."""
+    _publish_ordered(worker.home, phase="board", deadline_in=-30.0)
+    assert krp.pause_requested() is False
 
 
 def test_iteration_start_pauses_before_the_next_provider_call(worker):
