@@ -238,8 +238,16 @@ def pause_surface(agent: Any, record: Optional[RestartRecord] = None) -> Optiona
     ``kanban_restart_pause``; a gateway chat turn soft-stops and exits
     ``soft_stop_restart_pending``, which is what makes the gateway write ``resume_pending``.
     A cron, delegation or api_server run is neither: it keeps working (today's behaviour).
+
+    Chat is paused only in ``sessions``/``force``: §1/§5 say sessions stop after the board is
+    quiet, so during the ``board`` phase a chat turn keeps working — the same rule the
+    step-boundary soft stop (``soft_stop_requested``) already follows. Pausing chat in the board
+    phase would soft-stop a gateway turn on any API error, stream retry or the 120 s cap while the
+    board is still draining, which is the opposite of "board first, sessions last". Kanban stays
+    paused in every phase.
     """
-    if not (record if record is not None else restart_record()).honoured:
+    rec = record if record is not None else restart_record()
+    if not rec.honoured:
         return None
     if os.environ.get("HERMES_KANBAN_TASK"):
         try:
@@ -248,7 +256,7 @@ def pause_surface(agent: Any, record: Optional[RestartRecord] = None) -> Optiona
                 return SURFACE_KANBAN
         except Exception:
             logger.debug("kanban ownership check failed for the restart pause", exc_info=True)
-    if bool(getattr(agent, "_restart_soft_stop_eligible", False)) and enabled():
+    if rec.phase in ("sessions", "force") and bool(getattr(agent, "_restart_soft_stop_eligible", False)) and enabled():
         return SURFACE_CHAT
     return None
 
