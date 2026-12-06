@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger("gateway.kanban_shutdown_park")
 
@@ -129,17 +129,54 @@ def park_run(
     return {"task_id": task_id, "run_id": ended, "pid": pid, "retry_status": retry_status}
 
 
-def _write_handoff(conn, task_id: str, handoff: str) -> bool:
-    """The code-built handoff comment, written BEFORE the park and any signal. False on failure."""
+def _write_handoff(conn, task_id: str, handoff: str, *, run_id: Any = None,
+                   keep_current_handoff: Optional[Callable[[str], str]] = None) -> bool:
+    """The code-built handoff comment, written BEFORE the park and any signal. False on failure.
+
+    ``keep_current_handoff``: a ``[handoff]`` comment the card's CURRENT run already wrote is kept
+    and its body passed through that function, whose result is appended to it — so a gateway park
+    adds the budget line instead of overwriting the worker's own account (§4.3). ``task_comments``
+    has no run column, so the join is ``created_at >= task_runs.started_at`` for ``run_id``.
+    """
+    body = handoff
+    if keep_current_handoff is not None and run_id is not None:
+        existing = _current_run_handoff(conn, task_id, run_id)
+        if existing is not None:
+            body = keep_current_handoff(existing)
     try:
-        _kb().add_comment(conn, task_id, author="gateway", body=f"[handoff] {handoff}")
+        _kb().add_comment(conn, task_id, author="gateway", body=f"[handoff] {body}")
         return True
     except Exception as exc:
         logger.warning("kanban park: handoff comment for %s failed (%s); parking anyway", task_id, exc)
         return False
 
 
-def _park_board(conn, slug: str, me: int, reason: str, handoff: Optional[str] = None) -> list[dict]:
+_CURRENT_HANDOFF_SQL = (
+    "SELECT c.body FROM task_comments c JOIN task_runs r ON r.id = ? "
+    "WHERE c.task_id = ? AND c.created_at >= r.started_at AND c.body LIKE '[handoff]%' "
+    "ORDER BY c.id DESC LIMIT 1"
+)
+
+
+def _current_run_handoff(conn, task_id: str, run_id: Any) -> Optional[str]:
+    """The newest ``[handoff]`` comment written during run ``run_id``, else None."""
+    import sqlite3
+
+    try:
+        row = conn.execute(_CURRENT_HANDOFF_SQL, (int(run_id), task_id)).fetchone()
+    except (sqlite3.Error, OSError, ValueError, TypeError):  # no such run/table: keep the default
+        return None
+    if row is None:
+        return None
+    try:
+        body = row["body"]
+    except (IndexError, KeyError, TypeError):
+        body = row[0]
+    return body if isinstance(body, str) and body.strip() else None
+
+
+def _park_board(conn, slug: str, me: int, reason: str, handoff: Optional[str] = None,
+                keep_current_handoff: Optional[Callable[[str], str]] = None) -> list[dict]:
     kb = _kb()
     rows = conn.execute(
         "SELECT id, claim_lock, worker_pid, current_run_id FROM tasks "
@@ -149,12 +186,14 @@ def _park_board(conn, slug: str, me: int, reason: str, handoff: Optional[str] = 
     for row in rows:
         if not _owned_by_this_process(conn, row, me):
             continue
+        run_id = kb._row_get(row, "current_run_id")
         extra = None
-        if handoff is not None and not _write_handoff(conn, row["id"], handoff):
+        if handoff is not None and not _write_handoff(
+                conn, row["id"], handoff, run_id=run_id, keep_current_handoff=keep_current_handoff):
             extra = {"handoff_missing": True}
         done = park_run(
             conn, row["id"], claim_lock=row["claim_lock"], pid=int(kb._row_get(row, "worker_pid")),
-            run_id=kb._row_get(row, "current_run_id"), reason=reason, extra_payload=extra,
+            run_id=run_id, reason=reason, extra_payload=extra,
         )
         if done is not None:
             parked.append({"board": slug, **done})
@@ -202,11 +241,12 @@ def signal_parked(parked: list[dict]) -> None:
 
 def park_owned_runs(
     reason: str, *, owner_pid: Optional[int] = None, boards: Optional[list[str]] = None,
-    handoff: Optional[str] = None,
+    handoff: Optional[str] = None, keep_current_handoff: Optional[Callable[[str], str]] = None,
 ) -> list[dict]:
     """Park every in-flight kanban run this process is about to kill.
 
     ``reason`` names the stop for the board history ("gateway restart", "gateway shutdown").
+    ``keep_current_handoff`` keeps a ``[handoff]`` the run itself wrote (see ``_write_handoff``).
     Returns one dict per parked run (``board``/``task_id``/``run_id``/``pid``/``retry_status``);
     empty when nothing was in flight. Never raises — a parking failure must not block a shutdown.
     """
@@ -218,7 +258,7 @@ def park_owned_runs(
         conn = None
         try:
             conn = kbc.connect(board=slug)
-            parked.extend(_park_board(conn, slug, me, reason, handoff))
+            parked.extend(_park_board(conn, slug, me, reason, handoff, keep_current_handoff))
         except Exception as exc:
             logger.warning("kanban park: board %s skipped (%s)", slug, exc)
         finally:
@@ -230,10 +270,11 @@ def park_owned_runs(
     return parked
 
 
-def park_owned_runs_best_effort(reason: str, handoff: Optional[str] = None) -> list[dict]:
+def park_owned_runs_best_effort(reason: str, handoff: Optional[str] = None,
+                               keep_current_handoff: Optional[Callable[[str], str]] = None) -> list[dict]:
     """``park_owned_runs`` behind a blanket guard for the shutdown path."""
     try:
-        return park_owned_runs(reason, handoff=handoff)
+        return park_owned_runs(reason, handoff=handoff, keep_current_handoff=keep_current_handoff)
     except Exception as exc:
         logger.warning("kanban park: skipped (%s)", exc)
         return []
