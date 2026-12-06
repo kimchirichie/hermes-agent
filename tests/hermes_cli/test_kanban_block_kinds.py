@@ -198,3 +198,75 @@ def test_dependency_block_with_open_parent_stays_parked_across_dispatch_tick(
 # ---------------------------------------------------------------------------
 
 
+
+
+# ---------------------------------------------------------------------------
+# decision kind
+# ---------------------------------------------------------------------------
+
+
+def test_decision_kind_valid_sticky_and_assigns_rick(kanban_home: Path) -> None:
+    assert "decision" in kb.VALID_BLOCK_KINDS
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        assert kb.block_task(conn, tid, reason="merge go?", kind="decision")
+        t = kb.get_task(conn, tid)
+        assert (t.status, t.block_kind, t.assignee) == ("blocked", "decision", "rick")
+        assert any(e.kind == "assigned" and (e.payload or {}).get("via") == "decision_block"
+                   for e in kb.list_events(conn, tid))
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, tid).status == "blocked"
+
+
+def test_decision_without_reason_is_accepted(kanban_home: Path) -> None:
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        assert kb.block_task(conn, tid, kind="decision")
+        assert kb.get_task(conn, tid).block_kind == "decision"
+
+
+def test_untyped_block_still_works_and_keeps_assignee(kanban_home: Path) -> None:
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        assert kb.block_task(conn, tid)
+        t = kb.get_task(conn, tid)
+        assert (t.status, t.block_kind, t.assignee) == ("blocked", None, "worker")
+
+
+def test_decision_classifies_untyped_blocked_card_in_place(kanban_home: Path) -> None:
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        kb.block_task(conn, tid)
+        assert kb.block_task(conn, tid, reason="classify", kind="decision")
+        t = kb.get_task(conn, tid)
+        assert (t.status, t.block_kind, t.assignee) == ("blocked", "decision", "rick")
+
+
+def test_dependency_rekind_unchanged_and_not_decision(kanban_home: Path) -> None:
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        kb.block_task(conn, tid, reason="x", kind="dependency")
+        t = kb.get_task(conn, tid)
+        assert (t.block_kind, t.assignee) == ("needs_input", "worker")
+
+
+def test_cli_block_accepts_decision(kanban_home: Path) -> None:
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+    args = argparse.Namespace(task_id=tid, ids=None, reason=["pick"], kind="decision")
+    assert kanban_cli._cmd_block(args) == 0
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, tid).block_kind == "decision"
+
+
+def test_repeated_decision_block_reaches_triage_assigned_to_rick(kanban_home: Path) -> None:
+    with kbc.connect_closing() as conn:
+        tid = _running_task(conn)
+        kb.block_task(conn, tid, reason="x", kind="decision")
+        kb.unblock_task(conn, tid)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET assignee='worker' WHERE id=?", (tid,))
+        _make_running_again(conn, tid)
+        kb.block_task(conn, tid, reason="x", kind="decision")
+        t = kb.get_task(conn, tid)
+        assert (t.status, t.assignee) == ("triage", "rick")
