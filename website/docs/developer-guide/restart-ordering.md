@@ -487,6 +487,17 @@ check therefore uses a *second* predicate, `restart_pause_deadline_reached(agent
 any turn under a live ordered phase and is consumed differently per surface: a worker pauses its
 card, a chat turn soft-stops.
 
+The surface split also follows the phase order: `pause_surface` returns `chat` only in
+`sessions`/`force` — the same rule `soft_stop_requested` already enforces — so a chat turn keeps
+working through the `board` phase. Pausing chat in `board` would soft-stop a gateway turn on any API
+error, stream retry or the request-completion cap while the board is still draining, which is the
+opposite of "board first, sessions last". Kanban workers pause in every phase.
+
+Both the worker latch (`pause_requested`) and the chat surface key on the §5 bound, not on the 120 s
+`updated_at` freshness of `restart_pending()`: the ordered publisher republishes the record on every
+wait tick (throttled to ~1/s), so a snapshot is fresh by construction, and a worker must still pause
+while its copy is older than the runtime-status TTL as long as the published deadline is live.
+
 ## 6. Phase 3 — the gateway restarts
 
 *Change 1 — enforce the sessions budget.* `restart_sessions_budget` is parsed and clamped

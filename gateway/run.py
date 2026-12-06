@@ -3177,6 +3177,7 @@ class GatewayRunner(
     _restart_deadline_at: Optional[float] = None  # monotonic; set once per request by restart_phases
     _restart_phase_settings: Any = None
     _restart_sessions_at: Optional[float] = None  # monotonic entry of the sessions phase (ordered only)
+    _restart_status_published_at: Optional[float] = None  # monotonic last phase publish (ordered only)
     _restart_task_started: bool = False
     _restart_detached: bool = False
     _restart_via_service: bool = False

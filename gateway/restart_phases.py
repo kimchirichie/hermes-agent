@@ -24,6 +24,9 @@ logger = logging.getLogger("gateway.run")
 
 BOARD, SESSIONS, FORCE = "board", "sessions", "force"
 _MARGIN_S = 10.0
+# Ordered-only: the longest gap between two published phase writes. The wait polls at 0.1 s; a
+# write per poll would be 10 I/O ops a second for the whole restart, so throttle to ~1/s (§5).
+_REPUBLISH_EVERY_S = 1.0
 _FALSE = frozenset({"0", "false", "no", "off", "disable", "disabled", ""})
 
 
@@ -100,6 +103,7 @@ def anchor_deadline(runner, now: float) -> float:
     if getattr(runner, "_restart_deadline_at", None) is None:
         runner._restart_anchor_at = now
         runner._restart_deadline_at = now + runner._restart_phase_settings.deadline_s
+        runner._restart_status_published_at = None  # a new request publishes on its first tick
     return runner._restart_deadline_at
 
 
@@ -110,6 +114,7 @@ def clear_request(runner) -> None:
     runner._restart_phase = None
     runner._restart_board_parked = False
     runner._restart_sessions_at = None
+    runner._restart_status_published_at = None
 
 
 def live_kanban_runs(runner) -> int:
@@ -193,11 +198,17 @@ WORKER_HANDOFF_PREFIX = "Paused for a gateway restart"
 
 
 def tick(runner, now: float) -> str:
-    """One wait tick: advance the phase, run the transition side effects, publish on change.
+    """One wait tick: advance the phase, run the transition side effects, publish.
 
     Under ``agent.restart_ordered`` the park runs BEFORE the ``sessions`` phase is published
     (§4.4 Change 1): a label that says "sessions" while workers are still being killed is a lie
     the rollout would read as evidence. Flag off keeps today's publish-then-park order.
+
+    Ordered also republishes on every tick, not only on a phase change (§5, l.478): the board
+    phase can last ``restart_board_budget`` seconds (360 by default) and nothing else in the
+    restart path refreshes ``updated_at``, so a worker's snapshot would go stale under the 120 s
+    runtime-status TTL while the deadline is still live. Throttled to at most one write per
+    :data:`_REPUBLISH_EVERY_S`; flag off writes only on a phase change, as today.
     """
     anchor_deadline(runner, now)
     previous = getattr(runner, "_restart_phase", None)
@@ -206,6 +217,7 @@ def tick(runner, now: float) -> str:
         if now - runner._restart_anchor_at >= runner._restart_phase_settings.board_s:
             park_board_stragglers(runner)
         _warn_if_runs_live_at_sessions(runner)
+    published = False
     if phase != previous:
         runner._restart_phase = phase
         if _ordered(runner) and phase == SESSIONS:
@@ -214,6 +226,14 @@ def tick(runner, now: float) -> str:
                     previous, phase, now - runner._restart_anchor_at,
                     runner._restart_phase_settings.deadline_s, _safe_live(runner))
         runner._scale_to_zero_status("draining", "restart phase: status mark failed")
+        published = True
+    if not published and _ordered(runner):
+        last = getattr(runner, "_restart_status_published_at", None)
+        if last is None or now - last >= _REPUBLISH_EVERY_S:
+            runner._scale_to_zero_status("draining", "restart phase: status republish failed")
+            published = True
+    if published and _ordered(runner):
+        runner._restart_status_published_at = now
     if not _ordered(runner) and now - runner._restart_anchor_at >= runner._restart_phase_settings.board_s:
         park_board_stragglers(runner)
     return phase

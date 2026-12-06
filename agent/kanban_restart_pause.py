@@ -33,13 +33,27 @@ _MAX_ABANDONED_CALLS = 8
 
 
 def pause_requested(agent: Any = None) -> bool:
-    """True for a dispatcher-owned kanban worker while a phased restart is published; never raises."""
+    """True for a dispatcher-owned kanban worker while a phased restart is published; never raises.
+
+    Under ``agent.restart_ordered`` the latch keys on the published record's §5 bound
+    (``restart_record().honoured``: ordered, a known phase, deadline more than 5 s out), NOT on
+    ``restart_pending()`` freshness: the gateway republishes every tick under the ordered flag
+    (``gateway/restart_phases.py``), but a worker must still pause when its snapshot is older than
+    the 120 s runtime-status TTL while the deadline is live — checkpoints 1/2 exist to stop a new
+    provider call and the tool calls of a completed response, and neither may depend on how long
+    ago the file was written. With the flag off the expression is today's (phase + freshness).
+    """
     if not os.environ.get("HERMES_KANBAN_TASK"):
         return False
     try:
-        from agent.restart_soft_stop import restart_pending, restart_phase
+        from agent.restart_soft_stop import restart_pending, restart_phase, restart_record
         from tools.kanban_tools import _is_dispatcher_owned_worker
-        return restart_phase() is not None and restart_pending() and _is_dispatcher_owned_worker()
+        record = restart_record()
+        if record.ordered:
+            requested = record.honoured
+        else:
+            requested = restart_phase() is not None and restart_pending()
+        return requested and _is_dispatcher_owned_worker()
     except Exception:
         logger.debug("kanban restart-pause check failed", exc_info=True)
         return False
