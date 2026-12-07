@@ -180,6 +180,37 @@ def test_a_foreign_worker_is_counted_not_parked_and_owned_ones_are_parked(home, 
     assert not any(a["task_id"] == foreign_tid for a in plan["actions"])
 
 
+def test_an_owned_card_on_a_dead_pid_is_parked_without_a_signal(home, workers, monkeypatch, caplog):
+    """An OWNED row is parked even when its worker is gone, and nothing is SIGTERMed.
+
+    Today's ``_park_board`` parks owned rows regardless of liveness; ordered must not leave one
+    ``running`` on a dead pid, because that only reaches a reclaim at boot with no handoff. The
+    ``signal`` flag is what keeps ``signal_parked`` off a recycled pid.
+    """
+    from hermes_cli import kanban_shutdown_park as ksp
+
+    dead_pid = workers[0].pid
+    workers[0].kill()
+    workers[0].wait(timeout=10)
+    tid = _make_card("t_owned_dead", pid=dead_pid, owner_pid=os.getpid())
+
+    monkeypatch.setattr(ksp, "_board_slugs", lambda: ["default"])
+    result = ksp.park_all_running("gateway restart")
+    parked = [p for p in result["parked"] if p["task_id"] == tid]
+    assert len(parked) == 1, f"owned card on a dead pid was not parked: {result}"
+    assert parked[0]["signal"] is False
+    assert _row(tid)["status"] in ("ready", "review") and _row(tid)["worker_pid"] is None
+    assert _events(tid, "interrupted")
+
+    # signal_parked must skip a parked item whose worker was already gone. A live process is the
+    # witness: if the skip were broken it would be SIGTERMed here.
+    live_proc = workers[1]
+    ksp.signal_parked([{**parked[0], "pid": live_proc.pid, "signal": False}])
+    assert live_proc.poll() is None, "signal_parked SIGTERMed a worker whose park was flagged no-signal"
+    # And the dead pid itself is skipped for the same reason.
+    ksp.signal_parked(parked)
+
+
 def test_the_flag_off_park_still_skips_foreign_cards_silently(home, workers, monkeypatch, caplog):
     """Control: today's ``park_owned_runs`` path parks only owned runs and logs no foreign line."""
     from hermes_cli import kanban_shutdown_park as ksp

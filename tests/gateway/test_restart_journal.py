@@ -117,6 +117,22 @@ def test_the_foreign_worker_hold_is_recorded_once(home, monkeypatch):
     assert holds[0]["held_elapsed_s"] == 0.0  # the first tick of the hold
 
 
+def test_the_hold_is_one_line_per_restart_not_per_count(home, monkeypatch):
+    """The dedup key is the restart, not the live count: a changing census still writes one line."""
+    runner = _ordered(make_restart_runner()[0])
+    census = {"owned": 1, "live": 2, "union": 2}
+    monkeypatch.setattr(rp, "live_kanban_runs", lambda _r: 2)
+    monkeypatch.setattr(rp, "park_board_stragglers", lambda _r: [])
+    monkeypatch.setattr("hermes_cli.kanban_shutdown_park.count_live_runs", lambda *a, **k: dict(census))
+    rp.tick(runner, 100.0)
+    census["live"] = 3                      # another foreign worker appears mid-phase
+    monkeypatch.setattr(rp, "live_kanban_runs", lambda _r: 3)
+    rp.tick(runner, 102.0)
+    holds = [r for r in _lines(home) if r["kind"] == "hold"]
+    assert len(holds) == 1, f"hold dedup keyed on the count, not the restart: {len(holds)} lines"
+    assert holds[0]["restart_id"] == runner._restart_restart_id
+
+
 def test_a_journal_write_failure_never_breaks_the_tick(home, monkeypatch):
     runner = _ordered(make_restart_runner()[0])
 

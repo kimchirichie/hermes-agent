@@ -277,12 +277,17 @@ def count_live_runs(owner_pid: Optional[int] = None, boards: Optional[list[str]]
 
 
 def signal_parked(parked: list[dict]) -> None:
-    """SIGTERM the workers of runs that were just parked (the handoff and the park are already written)."""
+    """SIGTERM the workers of runs that were just parked (the handoff and the park are already written).
+
+    ``signal: False`` marks a park whose worker was already gone (a dead pid, or one
+    ``_row_worker_alive`` proved recycled): the row is parked, but nothing is signalled — killing a
+    recycled pid would hit a stranger.
+    """
     import signal
 
     for item in parked:
         pid = item.get("pid")
-        if not pid:
+        if not pid or item.get("signal", True) is False:
             continue
         try:
             os.kill(int(pid), signal.SIGTERM)
@@ -344,6 +349,11 @@ def park_all_running(reason: str, *, owner_pid: Optional[int] = None, boards: Op
     keeps it ``left_alone``. A foreign card gets no handoff comment, because nothing about its run
     is ending here.
 
+    An OWNED card is parked whether or not its worker is still alive — today's ``_park_board``
+    does the same, and leaving an owned card ``running`` on a dead pid only reaches a reclaim at
+    boot, without the handoff this sweep writes. Each parked item carries ``signal`` (the
+    ``_row_worker_alive`` verdict), so ``signal_parked`` never SIGTERMs a dead or recycled pid.
+
     Only ordered callers use this; the flag-off shutdown keeps ``park_owned_runs`` (which silently
     skips foreign cards) so today's path is unchanged.
     """
@@ -363,9 +373,11 @@ def park_all_running(reason: str, *, owner_pid: Optional[int] = None, boards: Op
             kb = _kb()
             for row in rows:
                 pid = kb._row_get(row, "worker_pid")
-                if not _row_worker_alive(row):
-                    continue  # a dead pid is boot recovery's reclaim, not this sweep's park
-                if not _owned_by_this_process(conn, row, me):
+                alive = _row_worker_alive(row)
+                owned = _owned_by_this_process(conn, row, me)
+                if not alive and not owned:
+                    continue  # a dead foreign pid is boot recovery's reclaim, not this sweep's park
+                if not owned:
                     logger.warning(
                         "restart: foreign worker %s on %s/%s cannot be signalled; left running",
                         pid, slug, row["id"])
@@ -381,7 +393,11 @@ def park_all_running(reason: str, *, owner_pid: Optional[int] = None, boards: Op
                     run_id=run_id, reason=reason, extra_payload=extra,
                 )
                 if done is not None:
-                    parked.append({"board": slug, **done})
+                    # An OWNED row is parked whether or not its worker is still alive: today's
+                    # ``_park_board`` does the same, and a card left ``running`` on a dead pid only
+                    # reaches a reclaim at boot with no handoff. ``signal`` carries liveness so a
+                    # recycled pid is never SIGTERMed (``_row_worker_alive`` proves the identity).
+                    parked.append({"board": slug, **done, "signal": alive})
         except Exception as exc:
             logger.warning("kanban park: board %s skipped (%s)", slug, exc, exc_info=True)
         finally:

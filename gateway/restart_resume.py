@@ -51,25 +51,34 @@ def _profile_home(root: Path, profile: str) -> Path:
     return root if profile == "default" else root / "profiles" / profile
 
 
-def _attempting_cron_targets(root: Path, since: float) -> set[str]:
-    """``session_key``s of cron deliveries that were mid-send (state ``attempting``) since *since*.
-
-    The delivery ledger's ``attempting`` state means "the send was started and its acknowledgement
-    never arrived", so the platform MAY have the message. Cron rows carry ``cron:<platform>:<chat>``
-    as their session key, which is exactly the target a refire would send to again. Read-only, and
-    best-effort: an unreadable store answers "no evidence" — the other two checks still apply.
-    """
+def _ro_connect(db: Path):
+    """A tracked read-only connection to *db*, or None when it is absent or unopenable."""
     import sqlite3
 
     from hermes_cli.sqlite_safe_read import connect_tracked
     from sqlite_support import read_only_db_uri
 
-    db = root / "state.db"
     if not db.is_file():
-        return set()
+        return None
     try:
-        conn = connect_tracked(read_only_db_uri(db), uri=True, timeout=5, tracking_path=db)
+        return connect_tracked(read_only_db_uri(db), uri=True, timeout=5, tracking_path=db)
     except sqlite3.Error:
+        return None
+
+
+def _attempting_cron_targets(home: Path, since: float) -> set[str]:
+    """``session_key``s of cron deliveries that were mid-send (state ``attempting``) since *since*.
+
+    The delivery ledger's ``attempting`` state means "the send was started and its acknowledgement
+    never arrived", so the platform MAY have the message. Cron rows carry ``cron:<platform>:<chat>``
+    as their session key, which is exactly the target a refire would send to again. *home* is the
+    profile home whose ``state.db`` holds that ledger (the launch root for the default profile).
+    Read-only, and best-effort: an unreadable store answers "no evidence" — the other checks apply.
+    """
+    import sqlite3
+
+    conn = _ro_connect(home / "state.db")
+    if conn is None:
         return set()
     try:
         rows = conn.execute(
@@ -81,6 +90,84 @@ def _attempting_cron_targets(root: Path, since: float) -> set[str]:
         return set()
     finally:
         conn.close()
+
+
+def _last_execution_delivery(home: Path, job_id: str) -> Optional[dict]:
+    """The job's newest attempt as ``{"execution_id", "delivery_outcome"}``, or None.
+
+    ``delivery_outcome`` is the firer's own record of what it did with the outward send; the
+    shutdown tail books ``not_attempted`` when no send was ever started (see
+    ``cron.scheduler_bookkeeping.finish_interrupted_run``). Best-effort: an unreadable ledger
+    answers None, which is "no proof" and therefore no refire.
+    """
+    import sqlite3
+
+    conn = _ro_connect(home / "cron" / "executions.db")
+    if conn is None:
+        return None
+    try:
+        # A ``missed`` row is the due scan's note about slots it skipped, not an attempt
+        # (``cron.executions.live_inflight_execution`` makes the same exclusion): it must not
+        # mask the run the shutdown actually cut.
+        row = conn.execute(
+            "SELECT id, delivery_outcome FROM executions WHERE job_id=? AND status != 'missed' "
+            "ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT 1",
+            (str(job_id),)).fetchone()
+        if row is None:
+            return None
+        return {"execution_id": str(row[0]), "delivery_outcome": row[1]}
+    except sqlite3.Error:
+        logger.debug("cron executions ledger read failed", exc_info=True)
+        return None
+    finally:
+        conn.close()
+
+
+def _queued_delivery_status(home: Path, execution_id: str) -> Optional[str]:
+    """The delivery queue's status for *execution_id* (live row or tombstone), else None.
+
+    A restart-safe worker hands its send to ``cron.delivery_queue`` under the execution id; the
+    replacement gateway's drain performs it after boot. Any row — ``pending`` included — is a
+    durable send for this run, never proof that nothing went out.
+    """
+    import sqlite3
+
+    conn = _ro_connect(home / "cron" / "deliveries.db")
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT status FROM deliveries WHERE execution_id=?", (str(execution_id),)).fetchone()
+        if row is None:
+            row = conn.execute(
+                "SELECT terminal_status FROM delivery_tombstones WHERE execution_id=?",
+                (str(execution_id),)).fetchone()
+        return None if row is None else str(row[0])
+    except sqlite3.Error:
+        logger.debug("cron delivery queue read failed", exc_info=True)
+        return None
+    finally:
+        conn.close()
+
+
+def _lane_is_local(job: dict) -> bool:
+    """True when NEITHER delivery lane of the job names an outward destination.
+
+    Both lanes matter: the interrupted run's notice goes out through ``failure_deliver`` when the
+    job sets one, so ``deliver: local`` alone is not proof that nothing could be sent. Only a job
+    whose normal AND failure lanes are ``local`` cannot duplicate a message. A lane that NAMES a
+    destination (``origin``, ``all``, ``telegram:<chat>``) whose targets do not resolve here is not
+    the same fact: the platform may have been loaded, or the origin present, when the run fired, so
+    an empty resolution is "no proof", never "nothing was sent".
+    """
+    try:
+        from cron.scheduler_delivery import _delivery_lane_value, _normalize_deliver_value
+
+        return all(_normalize_deliver_value(_delivery_lane_value(job, for_failure=for_failure))
+                   == "local" for for_failure in (False, True))
+    except Exception:  # an unreadable lane is not proof either
+        logger.debug("cron delivery lane read failed", exc_info=True)
+        return False
 
 
 def _deliver_session_keys(job: dict) -> set[str]:
@@ -105,19 +192,49 @@ def _deliver_session_keys(job: dict) -> set[str]:
     return keys
 
 
-def _delivery_evidence(job: dict, attempting: set[str]) -> str:
-    """Why this casualty may have delivered already, or '' when nothing may have landed (§6.3, I5).
+def _delivery_evidence(job: dict, attempting: set[str], *, home: Path) -> str:
+    """Why this casualty may have delivered already, or '' when it is PROVEN nothing was sent.
 
-    Three independent signals, any one of which blocks a refire: a target acked with no delivery
-    proof (``last_delivery_unverified``), a recorded delivery error (``last_delivery_error``), or a
-    ledger row that was mid-send to one of this job's own targets (``attempting``).
+    §6.3 / I5: a refire may only happen on positive proof that nothing left the process, because
+    the send that did land looks exactly like one that never ran — the job's
+    ``last_delivery_unverified``/``last_delivery_error`` are empty for a verified send
+    (``cron/scheduler_delivery.py``), and the stop books every casualty ``error`` regardless.
+
+    Signals, any one of which blocks the refire:
+
+    * a target acked with no delivery proof (``last_delivery_unverified``);
+    * a recorded delivery error (``last_delivery_error``);
+    * a ledger row that was mid-send to one of this job's own targets (``attempting``);
+    * a ``cron.delivery_queue`` row for the last execution — a restart-safe worker's send is
+      durable and the replacement gateway's drain performs it after boot;
+    * a last execution whose own ``delivery_outcome`` is not ``not_attempted``, which the shutdown
+      tail (``cron.scheduler_bookkeeping.finish_interrupted_run``) books from the run's
+      ``delivery_attempted``. No execution row at all is no proof either.
+
+    The early "nothing to send" answer needs the job's lanes to BE ``local``, not merely to resolve
+    to no target here: an ``origin``/``all``/platform target that does not resolve in this process
+    may have resolved when the run fired, so it falls through to the execution record instead of
+    being read as proof. That record is authoritative either way — it is the firer's own account.
     """
     if job.get("last_delivery_unverified"):
         return "delivery may have landed (unverified target)"
     if str(job.get("last_delivery_error") or "").strip():
         return "delivery may have landed (delivery error recorded)"
-    if _deliver_session_keys(job) & attempting:
+    keys = _deliver_session_keys(job)
+    if keys & attempting:
         return "delivery may have landed (send was mid-flight)"
+    if _lane_is_local(job):
+        return ""  # no outward destination in either lane: a refire cannot duplicate a message
+    from cron.scheduler_bookkeeping import NOT_ATTEMPTED
+
+    last = _last_execution_delivery(home, str(job.get("id") or ""))
+    if last is None:
+        return "delivery may have landed (no execution record)"
+    queued = _queued_delivery_status(home, last["execution_id"])
+    if queued is not None:
+        return f"delivery may have landed (queued send {queued})"
+    if last.get("delivery_outcome") != NOT_ATTEMPTED:
+        return "delivery may have landed (no proof the send never started)"
     return ""
 
 
@@ -136,7 +253,7 @@ def refire_cron_casualties(casualties: list[dict], *, root: Path, stagger_s: flo
     now = time.time() if now is None else now
     since = float(since) if since is not None else now - 6 * 3600
     previous = set(_read_json(_state_dir() / REFIRED_NAME) or [])
-    attempting = _attempting_cron_targets(root, since) if ordered else set()
+    attempting_by_home: dict[Path, set[str]] = {}
     refire: list[dict] = []
     skipped: dict[str, str] = {}
     for job in casualties:
@@ -147,9 +264,10 @@ def refire_cron_casualties(casualties: list[dict], *, root: Path, stagger_s: flo
         if len(refire) >= cap:
             skipped[key] = "cap per boot"
             continue
+        home = _profile_home(root, job["profile"])
         try:
             from cron.jobs import get_job, use_cron_store
-            with use_cron_store(_profile_home(root, job["profile"])):
+            with use_cron_store(home):
                 live = get_job(job["job_id"])
         except Exception as exc:
             skipped[key] = f"unreadable: {type(exc).__name__}"
@@ -158,7 +276,9 @@ def refire_cron_casualties(casualties: list[dict], *, root: Path, stagger_s: flo
             skipped[key] = "paused or gone"
             continue
         if ordered:
-            why = _delivery_evidence(live, attempting)
+            if home not in attempting_by_home:
+                attempting_by_home[home] = _attempting_cron_targets(home, since)
+            why = _delivery_evidence(live, attempting_by_home[home], home=home)
             if why:
                 skipped[key] = why
                 continue
@@ -275,11 +395,14 @@ async def run_phased_boot_recovery(runner) -> str:
 
 
 def _journal_boot_resume(result: dict[str, Any], fired: int, plan: dict[str, Any]) -> None:
-    """One ``boot-resume`` line carrying the stopped restart's id (§10, §7.2's other artifact).
+    """One ``boot-resume`` line for the restart that actually stopped this gateway (§10, §7.2).
 
-    The id comes from the journal itself: the ``request``/``force`` line the previous process wrote
-    is the only durable link between the restart that stopped and this boot. No id => no line, so a
-    first boot after a crash writes nothing and §7.2 settles nothing.
+    The id comes from the journal itself: the ``force`` line the stopping process wrote is the only
+    durable link between that restart and this boot. ``latest_restart_id()`` is the newest id EVER
+    written, so it is only this boot's restart when that id carries a ``force`` line (the stop
+    happened) and no ``boot-resume`` line yet (this is the first boot since it). A boot after a
+    crash, after a plain non-restart shutdown, or a second boot of the same restart writes nothing —
+    otherwise §7.2's settlement would see a fresh line for an id that never stopped this process.
     """
     try:
         from gateway import restart_journal as journal
@@ -287,8 +410,8 @@ def _journal_boot_resume(result: dict[str, Any], fired: int, plan: dict[str, Any
         restart_id = journal.latest_restart_id()
         if not restart_id:
             return
-        # §7.2's settlement reads a `force` (or `boot-resume`) line with this id; the stop's own line is
-        # written by the shutdown park below, so nothing here may assume one exists yet.
+        if not journal.has_line(restart_id, ("force",)) or journal.has_line(restart_id, ("boot-resume",)):
+            return
         cards = result.get("cards") or {}
         journal.write("boot-resume", restart_id, cron_refired=fired,
                       cron_skipped=len(plan.get("skipped") or {}),

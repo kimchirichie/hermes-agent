@@ -4,6 +4,13 @@ import threading
 from typing import Optional
 
 EMPTY_RESPONSE_ERROR = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
+# ``executions.delivery_outcome`` for a run the shutdown cut BEFORE any outward send started: the
+# one value that is positive proof nothing left the process, so a boot may refire the job. Every
+# other outcome (or none at all) means a send may have landed and the refire is refused
+# (``gateway/restart_resume._delivery_evidence``).
+NOT_ATTEMPTED = "not_attempted"
+# The same run when a send WAS started and its result never landed: the message may be out there.
+DELIVERY_ATTEMPTED_UNKNOWN = "unknown"
 
 
 def fail_empty_response(d, final_response):
@@ -14,8 +21,16 @@ def fail_empty_response(d, final_response):
         d.error = EMPTY_RESPONSE_ERROR
 
 
-def finish_interrupted_run(job, execution_id, delivery_error):
-    """Shutdown already advanced this run; update a failed notice without spending another fire."""
+def finish_interrupted_run(job, execution_id, delivery_error, *, delivery_attempted: bool = False):
+    """Shutdown already advanced this run; update a failed notice without spending another fire.
+
+    ``delivery_attempted`` is the run's own ``d.delivery_attempted``: the shutdown tail is the last
+    writer this run gets, so it is the only place that can say whether an outward send was ever
+    started. It lands on the execution row as ``delivery_outcome`` — ``not_attempted`` is the
+    positive proof a boot's cron refire needs, ``unknown`` says a send may have gone out. Without
+    this the interrupted run looks exactly like a verified delivery (both job-level delivery fields
+    empty), and the boot would send the same message twice.
+    """
     from cron import scheduler
     logger = scheduler.logger
     if delivery_error:
@@ -25,8 +40,10 @@ def finish_interrupted_run(job, execution_id, delivery_error):
             update_job(job['id'], {'last_delivery_error': sanitize_persisted_error(delivery_error)})
         except Exception as exc:
             logger.debug('Failed recording delivery_error for interrupted job %s: %s', job['id'], exc, exc_info=True)
-    scheduler.finish_execution(execution_id, success=False,
-                               error='Interrupted by gateway shutdown before terminal completion.')
+    scheduler.finish_execution(
+        execution_id, success=False,
+        error='Interrupted by gateway shutdown before terminal completion.',
+        delivery_outcome=DELIVERY_ATTEMPTED_UNKNOWN if delivery_attempted else NOT_ATTEMPTED)
 
 
 def _classify_delivery_outcome(

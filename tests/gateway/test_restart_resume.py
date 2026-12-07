@@ -99,10 +99,118 @@ def test_an_attempting_ledger_row_blocks_a_refire(state):
     assert "mid-flight" in plan["skipped"]["default/inflight"]
 
 
-def test_a_job_with_empty_delivery_fields_is_refired(state):
+def _execution_row(root, job_id, *, outcome, execution_id="exec-1", claimed_at=None, status="failed"):
+    """One terminal executions row for *job_id* — the firer's own record of its outward send."""
+    import sqlite3
+
+    db = root / "cron" / "executions.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS executions (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, "
+            "claimed_at TEXT, status TEXT, delivery_outcome TEXT)")
+        conn.execute(
+            "INSERT OR REPLACE INTO executions (id, job_id, claimed_at, status, delivery_outcome) "
+            "VALUES (?,?,?,?,?)",
+            (execution_id, job_id, claimed_at or datetime.now().astimezone().isoformat(),
+             status, outcome))
+        conn.commit()
+    finally:
+        conn.close()
+    return execution_id
+
+
+def _queued_send(root, execution_id, status="pending"):
+    """A cron.delivery_queue row for *execution_id*: a restart-safe worker's durable send."""
+    import sqlite3
+
+    db = root / "cron" / "deliveries.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS deliveries (execution_id TEXT PRIMARY KEY, status TEXT)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS delivery_tombstones (execution_id TEXT PRIMARY KEY, "
+            "terminal_status TEXT)")
+        conn.execute("INSERT OR REPLACE INTO deliveries (execution_id, status) VALUES (?,?)",
+                     (execution_id, status))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_a_job_with_proven_no_send_is_refired(state):
+    """§6.3: the one positive proof — the firer booked ``not_attempted`` — allows the refire."""
     _delivered_job(state, "clean")
+    _execution_row(state, "clean", outcome="not_attempted")
     plan = rr.refire_cron_casualties([_casualty("default", "clean")], root=state, ordered=True)
     assert [j["job_id"] for j in plan["refire"]] == ["clean"]
+
+
+def test_a_job_with_no_outward_target_is_refired(state):
+    """Nothing to send in either lane means nothing to duplicate, so the ordinary plan stands."""
+    _delivered_job(state, "local_only", deliver="local")
+    plan = rr.refire_cron_casualties([_casualty("default", "local_only")], root=state, ordered=True)
+    assert [j["job_id"] for j in plan["refire"]] == ["local_only"]
+
+
+def test_a_lane_that_only_fails_to_resolve_here_is_not_proof(state):
+    """``deliver: origin`` with no origin in this process is no proof: it may have resolved at fire."""
+    _delivered_job(state, "originless", deliver="origin")
+    plan = rr.refire_cron_casualties([_casualty("default", "originless")], root=state, ordered=True)
+    assert plan["refire"] == []
+    assert "no execution record" in plan["skipped"]["default/originless"]
+
+
+def test_a_failure_lane_makes_a_local_job_outward(state):
+    """The interrupted run's notice goes out through ``failure_deliver``: ``deliver: local`` is not proof."""
+    _delivered_job(state, "fail_lane", deliver="local")
+    path = state / "cron" / "jobs.json"
+    jobs = json.loads(path.read_text())["jobs"]
+    jobs[-1]["failure_deliver"] = "telegram:42"
+    path.write_text(json.dumps({"jobs": jobs}))
+    plan = rr.refire_cron_casualties([_casualty("default", "fail_lane")], root=state, ordered=True)
+    assert plan["refire"] == []
+    assert "no execution record" in plan["skipped"]["default/fail_lane"]
+
+
+def test_a_missed_row_does_not_mask_the_interrupted_attempt(state):
+    """A ``missed`` row is the due scan's note, not an attempt: the shutdown's row must still be read."""
+    _delivered_job(state, "masked")
+    _execution_row(state, "masked", outcome="unknown", execution_id="cut", claimed_at=datetime.now().astimezone().isoformat())
+    _execution_row(state, "masked", outcome=None, execution_id="missed-1", status="missed", claimed_at=datetime.now().astimezone().isoformat())
+    plan = rr.refire_cron_casualties([_casualty("default", "masked")], root=state, ordered=True)
+    assert plan["refire"] == []
+    assert "no proof the send never started" in plan["skipped"]["default/masked"]
+
+
+def test_an_empty_delivery_record_with_no_proof_is_reported_not_refired(state):
+    """The regression the review found: empty job fields are NOT proof that nothing landed."""
+    _delivered_job(state, "unproven")
+    plan = rr.refire_cron_casualties([_casualty("default", "unproven")], root=state, ordered=True)
+    assert plan["refire"] == []
+    assert "no execution record" in plan["skipped"]["default/unproven"]
+
+
+def test_an_attempted_send_blocks_a_refire(state):
+    """A send was started and its outcome never landed: the message may be out there."""
+    _delivered_job(state, "landed")
+    _execution_row(state, "landed", outcome="unknown")
+    plan = rr.refire_cron_casualties([_casualty("default", "landed")], root=state, ordered=True)
+    assert plan["refire"] == []
+    assert "no proof the send never started" in plan["skipped"]["default/landed"]
+
+
+def test_a_queued_send_blocks_a_refire(state):
+    """A restart-safe worker's queue row is a durable send the next gateway drains."""
+    _delivered_job(state, "queued_job")
+    execution_id = _execution_row(state, "queued_job", outcome="queued")
+    _queued_send(state, execution_id, status="pending")
+    plan = rr.refire_cron_casualties([_casualty("default", "queued_job")], root=state, ordered=True)
+    assert plan["refire"] == []
+    assert "queued send pending" in plan["skipped"]["default/queued_job"]
 
 
 def test_the_flag_off_plan_ignores_delivery_evidence(state):
@@ -110,6 +218,92 @@ def test_the_flag_off_plan_ignores_delivery_evidence(state):
     _delivered_job(state, "unverified2", unverified=["telegram:42"])
     plan = rr.refire_cron_casualties([_casualty("default", "unverified2")], root=state)
     assert [j["job_id"] for j in plan["refire"]] == ["unverified2"]
+
+
+# ── the review's probe: a verified send that landed, then marked interrupted at the stop ──
+
+def _interrupted_run(state, job_id, *, delivery_attempted):
+    """Drive the real shutdown tail: an execution the stop cuts, booked by ``finish_interrupted_run``."""
+    from cron import executions, jobs
+    from cron.scheduler_bookkeeping import finish_interrupted_run
+
+    with jobs.use_cron_store(state):
+        fire = executions.create_execution(job_id, source="test")["id"]
+        executions.mark_execution_running(fire)
+        finish_interrupted_run(jobs.get_job(job_id), fire, None,
+                               delivery_attempted=delivery_attempted)
+        row = executions.get_execution(fire)
+        assert row is not None and row["status"] == "failed"
+        assert row["delivery_outcome"] == ("unknown" if delivery_attempted else "not_attempted")
+    return fire
+
+
+def test_a_landed_send_then_interrupt_mark_is_not_refired(state):
+    """The probe from review t_35b15e3a: a send that LANDED is refired and the message goes twice.
+
+    Both job-level delivery fields are empty for a verified send (``cron/scheduler_delivery.py``)
+    and the stop books the job ``error`` either way, so only the run's own record can tell the two
+    apart. ``finish_interrupted_run`` now books ``delivery_attempted`` onto the execution row.
+    """
+    from hermes_cli import boot_recovery as br
+
+    _delivered_job(state, "rpt")
+    _interrupted_run(state, "rpt", delivery_attempted=True)
+    since = int(time.time()) - 3600
+    from cron import jobs
+    with jobs.use_cron_store(state):
+        from cron.jobs import mark_job_run
+        assert mark_job_run("rpt", False, "Gateway shutdown (restart) killed the job's tool "
+                                          "subprocess before the run finished.")
+    casualties = br.scan_cron(state, since, ordered=True)
+    assert [c["job_id"] for c in casualties] == ["rpt"]
+    plan = rr.refire_cron_casualties(casualties, root=state, ordered=True, since=since)
+    assert plan["refire"] == [], "a send that landed is refired: the message is sent twice"
+
+
+def test_a_run_cut_before_any_send_is_still_refired(state):
+    """Control for the probe: the same shutdown mark with NO send started keeps the refire."""
+    from hermes_cli import boot_recovery as br
+
+    _delivered_job(state, "rpt2")
+    _interrupted_run(state, "rpt2", delivery_attempted=False)
+    since = int(time.time()) - 3600
+    from cron import jobs
+    with jobs.use_cron_store(state):
+        from cron.jobs import mark_job_run
+        assert mark_job_run("rpt2", False, "Gateway shutdown (restart) killed the job's tool "
+                                           "subprocess before the run finished.")
+    casualties = br.scan_cron(state, since, ordered=True)
+    plan = rr.refire_cron_casualties(casualties, root=state, ordered=True, since=since)
+    assert [j["job_id"] for j in plan["refire"]] == ["rpt2"]
+
+
+# ── the review's probe: a boot-resume line only for the restart that actually stopped ──
+
+def test_a_later_boot_after_a_crash_writes_no_boot_resume_line(state):
+    """Probe from review t_35b15e3a: a crash boot reuses the previous restart's id and appends.
+
+    ``latest_restart_id()`` is the newest id ever written, so the line is written only while that
+    id carries a ``force`` line (the stop happened) and has no ``boot-resume`` line yet.
+    """
+    from gateway import restart_journal as journal
+
+    journal.write("request", "OLD-ID")
+    journal.write("force", "OLD-ID")
+    rr._journal_boot_resume({"cards": {}}, 0, {"skipped": {}})   # the restart's own boot
+    rr._journal_boot_resume({"cards": {}}, 0, {"skipped": {}})   # a later crash boot
+    boots = [r for r in journal.records() if r["kind"] == "boot-resume"]
+    assert len(boots) == 1, f"crash boot wrote a fresh boot-resume against the stale id: {len(boots)} lines"
+    assert boots[0]["restart_id"] == "OLD-ID"
+
+
+def test_a_request_without_a_force_line_writes_no_boot_resume_line(state):
+    """A plain non-restart shutdown leaves a ``request`` but no ``force``: nothing to settle."""
+    from gateway import restart_journal as journal
+
+    journal.write("request", "ABANDONED")
+    rr._journal_boot_resume({"cards": {}}, 0, {"skipped": {}})
+    assert [r for r in journal.records() if r["kind"] == "boot-resume"] == []
 
 
 def test_a_bare_interrupted_is_no_longer_a_shutdown_match_under_the_flag(state):

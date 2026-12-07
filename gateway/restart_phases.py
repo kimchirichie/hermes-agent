@@ -227,7 +227,8 @@ def park_board_stragglers(runner) -> list[dict]:
                       foreign=[f"{f['board']}/{f['task_id']}" for f in foreign],
                       budget_s=budget)
         if parked:
-            journal.write("signal", restart_id, pids=[p.get("pid") for p in parked])
+            journal.write("signal", restart_id,
+                          pids=[p.get("pid") for p in parked if p.get("signal", True)])
     return parked
 
 
@@ -313,12 +314,14 @@ def _journal_tick(runner, now: float, phase: str) -> None:
         journal.write("force", restart_id, elapsed_s=elapsed,
                       live_kanban_runs=_safe_live(runner))
     if hold:
-        key = (restart_id, hold["foreign_live"])
+        # One ``hold`` line per restart: it is the fact that phase 1 was held by a worker this
+        # gateway cannot signal, not a per-card census (the per-tick ``phase`` lines already carry
+        # the live count, and the card ids are in the ``park`` line's ``foreign`` list).
         seen = getattr(runner, "_restart_journal_hold_keys", None)
         if seen is None:
             seen = runner._restart_journal_hold_keys = set()
-        if key not in seen:
-            seen.add(key)
+        if restart_id not in seen:
+            seen.add(restart_id)
             journal.write("hold", restart_id, reason="foreign worker long tool run",
                           **hold)
 
@@ -365,8 +368,8 @@ def park_at_stop(runner, reason: str) -> list[dict]:
 def _foreign_hold(runner, now: float) -> dict:
     """The foreign workers still live at this tick — the reason phase 1 cannot end early (§4.4.4).
 
-    Recorded once per restart per foreign card in the journal (``hold``), so the rollout's
-    evidence shows WHY a board phase ran to its budget: a worker this gateway cannot signal.
+    Recorded once per restart in the journal (``hold``), so the rollout's evidence shows WHY a
+    board phase ran to its budget: a worker this gateway cannot signal.
     """
     try:
         from hermes_cli.kanban_shutdown_park import count_live_runs

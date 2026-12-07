@@ -180,14 +180,36 @@ async def test_flag_off_wait_is_the_old_path(monkeypatch):
 
 
 def _load_main_rick(path, name):
-    """The module exactly as it is on main-rick (before the phased restart), for old-vs-new runs."""
+    """The module as it was BEFORE this slice, for old-vs-new runs.
+
+    The baseline is the merge-base with ``main-rick``, not ``main-rick``'s tip: the ordered-restart
+    work is itself on ``main-rick`` now, so the tip would compare the new code with the new code and
+    the flag-off control would assert nothing. The merge-base is the last commit that predates the
+    phased restart, which is exactly what these controls mean.
+
+    Registered in ``sys.modules`` before ``exec``: a module executed with no import machinery
+    resolves ``from __future__ import annotations`` dataclass fields through
+    ``sys.modules[cls.__module__]``, so an unregistered one raises AttributeError on any dataclass.
+    """
     import importlib.util
     import subprocess
-    root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()
-    src = subprocess.run(["git", "-C", root, "show", f"main-rick:{path}"], capture_output=True, text=True, check=True).stdout
+    import sys
+
+    def _git(*args):
+        return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    root = _git("rev-parse", "--show-toplevel")
+    base = _git("-C", root, "merge-base", "HEAD", "main-rick")
+    src = subprocess.run(["git", "-C", root, "show", f"{base}:{path}"],
+                         capture_output=True, text=True, check=True).stdout
     spec = importlib.util.spec_from_loader(name, loader=None)
     mod = importlib.util.module_from_spec(spec)
-    exec(compile(src, f"main-rick:{path}", "exec"), mod.__dict__)
+    sys.modules[name] = mod
+    try:
+        exec(compile(src, f"{base}:{path}", "exec"), mod.__dict__)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
     return mod
 
 

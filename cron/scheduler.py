@@ -3275,7 +3275,11 @@ def _run_one_job_body(
 
         if _consume_interrupted_flag(job["id"], execution_token):
             from cron.scheduler_bookkeeping import finish_interrupted_run
-            finish_interrupted_run(job, execution_id, delivery_error)
+            # The shutdown tail is this run's last writer: record whether the outward send was ever
+            # started, so the boot's refire rule has positive proof instead of two empty fields
+            # (a verified delivery looks identical to one that never ran).
+            finish_interrupted_run(job, execution_id, delivery_error,
+                                   delivery_attempted=delivery_attempted)
             return True
 
         from cron.scheduler_bookkeeping import finish_completed_run
