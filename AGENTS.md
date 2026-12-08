@@ -5,6 +5,8 @@ Read each area's auto-loaded `AGENTS.md` before editing. `scripts/check`: 12k ch
 
 **Never give up on the right solution.**
 
+**Branch:** work in place on `main-rick`, not `main` (stale upstream copy); never push to `origin` (NousResearch), push to `fork`. No worktrees; diff against `main-rick`.
+
 ## Design and review rules
 
 One core serves CLI, TUI, Desktop, web, ACP and messaging. Extend via plugins and skills.
@@ -46,7 +48,7 @@ terminal + file or a skill already does the job; `offset`/`limit` pagination on 
 change-detector tests; plugins that touch core files; third-party products in the core tree (ship a
 standalone plugin repo).
 
-**Before you call it a bug,** verify the claim AND the intent (`git log -p -S "<symbol>"`): the
+**Before you call it a bug,** verify the claim and the intent (`git log -p -S "<symbol>"`): the
 isolation is often the design (profiles are islands on purpose), an absence can be load-bearing,
 and a fix that cannot point to the line where the bug manifests has an unverified premise.
 
@@ -64,8 +66,7 @@ otherwise).
 `source ./activate` (`activate.fish`, `activate.ps1`) provisions and activates the PM environment; pick an isolated `HERMES_HOME`/`HERMES_RUNTIME_DIR` first
 (`apps/docs/content/en/reference/package-management.md#developer-workflow`). Tests need the separate test
 environment in `CONTRIBUTING.md`. **`python scripts/check`** (`just check`) runs every blocking
-lint check CI runs, with CI's pinned tools; `--install-hook pre-push` runs it on every push (re-run
-after pulling to refresh the hook). `just` lists every developer command (lefthook calls the same
+lint check CI runs, with CI's pinned tools; `--install-hook pre-push` runs it on every push. `just` lists every developer command (lefthook calls the same
 recipes); a new command is a `scripts/` file plus a recipe. The `HX0xx`/`PS-P0x` rules and their
 fixes are in `scripts/code_health/config.py`; `# noqa` does not waive a finding,
 `# health: allow <RULE> -- <why>` does.
@@ -101,7 +102,7 @@ per variant and a name → variant table (`terminal_backends/`, its table still 
 
 - **Find code by topic:** `search_files` for `def name` in `<stem>/` and `<stem>_*.py`, not the facade.
 - **Imports go at module top:** topic modules import one another, never the facade; a cycle means
-  a shared name belongs in a lower module. Patch where the name is looked up.
+  a shared name belongs in a lower module.
 - **Size and complexity are ratcheted per unit:** new functions CC ≤ 20, ≤ 300 lines, nesting ≤ 6;
   files ≤ 2,000 lines; units already over may only go down (move code into `<stem>/`).
 - **Shape:** code imports on 3.11 (no PEP 695 syntax); import has no side effect but tool registration
