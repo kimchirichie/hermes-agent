@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_db_graph import decompose_triage_task
+from hermes_cli.kanban_db_graph import decompose_triage_task, has_decomposed_event
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import profiles as profiles_mod
 from hermes_cli.kanban_triage.hold import list_automatic_triage_ids
@@ -109,6 +109,10 @@ Default assignee (used when no profile fits a task): {default_assignee}
 
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
+
+# One wording for "the graph is already committed / the root is no longer
+# triage", whether it is caught before the aux call or at fan-out time.
+_ALREADY_DECOMPOSED = "task already decomposed or moved out of triage"
 
 
 @dataclass
@@ -222,7 +226,13 @@ def _load_routing(*, root_assignee: Optional[str] = None) -> _Routing:
 
 
 def _apply_single(
-    task: kb.Task, parsed: dict, routing: _Routing, author: str, *, allow_loop_parked: bool = False,
+    task: kb.Task,
+    parsed: dict,
+    routing: _Routing,
+    author: str,
+    board: Optional[str] = None,
+    *,
+    allow_loop_parked: bool = False,
 ) -> DecomposeOutcome:
     """``fanout=false``: single-task spec promotion (same effect as specify)."""
     title_val, body_val = _title_body(parsed)
@@ -233,7 +243,7 @@ def _apply_single(
         )
     if title_val is None and body_val is None:
         return DecomposeOutcome(task.id, False, "decomposer returned fanout=false with no title/body")
-    with kbc.connect_closing() as conn:
+    with kbc.connect_closing(board=board) as conn:
         ok = specify_triage_task(
             conn, task.id, title=title_val, body=body_val, assignee=assignee_val, author=author,
             allow_loop_parked=allow_loop_parked,
@@ -278,7 +288,13 @@ def _clean_children(task_id: str, raw_tasks: list, routing: _Routing) -> tuple[l
 
 
 def _apply_fanout(
-    task_id: str, parsed: dict, routing: _Routing, author: str, *, allow_loop_parked: bool = False,
+    task_id: str,
+    parsed: dict,
+    routing: _Routing,
+    author: str,
+    board: Optional[str] = None,
+    *,
+    allow_loop_parked: bool = False,
 ) -> DecomposeOutcome:
     raw_tasks = parsed.get("tasks") or []
     if not isinstance(raw_tasks, list) or not raw_tasks:
@@ -287,7 +303,7 @@ def _apply_fanout(
     if reason:
         return DecomposeOutcome(task_id, False, reason)
     try:
-        with kbc.connect_closing() as conn:
+        with kbc.connect_closing(board=board) as conn:
             child_ids = decompose_triage_task(
                 conn,
                 task_id,
@@ -303,7 +319,7 @@ def _apply_fanout(
         logger.exception("decompose: DB error on task %s", task_id)
         return DecomposeOutcome(task_id, False, f"DB error: {type(exc).__name__}")
     if child_ids is None:
-        return DecomposeOutcome(task_id, False, "task already decomposed or moved out of triage", has_graph=True)
+        return DecomposeOutcome(task_id, False, _ALREADY_DECOMPOSED, has_graph=True)
     return DecomposeOutcome(
         task_id, True, f"decomposed into {len(child_ids)} children", fanout=True, child_ids=child_ids,
     )
@@ -314,15 +330,30 @@ def decompose_task(
     *,
     author: Optional[str] = None,
     timeout: Optional[int] = None,
+    board: Optional[str] = None,
     allow_loop_parked: bool = False,
 ) -> DecomposeOutcome:
     """Decompose a triage task into a graph of child tasks. Expected failures
     (not in triage, no aux client, API error, malformed/empty reply) surface
     as ``ok=False``. ``allow_loop_parked``: a person named this card, so it may also be
-    one held for them."""
-    task, reason = _load_triage_task(task_id, allow_loop_parked=allow_loop_parked)
+    one held for them.
+
+    ``board`` names the board the caller already resolved (the gateway's
+    auto-decompose tick passes the slug it is iterating). Without it the
+    ambiguous ambient chain decides, which is only correct for a CLI run.
+    """
+    task, reason = _load_triage_task(task_id, allow_loop_parked=allow_loop_parked, board=board)
     if task is None:
         return DecomposeOutcome(task_id, False, reason)
+
+    # Cheap no-op guard BEFORE the aux call: a task that already has a
+    # ``decomposed`` event can never fan out again (``decompose_triage_task``
+    # rejects it), so asking the LLM about it buys a guaranteed rejection.
+    # Without this the gateway tick paid an aux call per stuck triage card,
+    # every tick, forever.
+    with kbc.connect_closing(board=board) as conn:
+        if has_decomposed_event(conn, task_id):
+            return DecomposeOutcome(task_id, False, _ALREADY_DECOMPOSED)
 
     routing = _load_routing(root_assignee=task.assignee)
     raw, reason = _call_aux(
@@ -343,11 +374,22 @@ def decompose_task(
 
     audit_author = author or _profile_author()
     if not parsed.get("fanout"):
-        return _apply_single(task, parsed, routing, audit_author, allow_loop_parked=allow_loop_parked)
-    return _apply_fanout(task_id, parsed, routing, audit_author, allow_loop_parked=allow_loop_parked)
+        return _apply_single(task, parsed, routing, audit_author, board=board, allow_loop_parked=allow_loop_parked)
+    return _apply_fanout(task_id, parsed, routing, audit_author, board=board, allow_loop_parked=allow_loop_parked)
 
 
-def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
-    """Triage cards a sweep may take; ``tenant`` narrows it."""
-    with kbc.connect_closing() as conn:
-        return list_automatic_triage_ids(conn, tenant=tenant, limit=1000)
+def list_triage_ids(
+    *, tenant: Optional[str] = None, board: Optional[str] = None, include_decomposed: bool = False,
+) -> list[str]:
+    """Return task ids currently in the triage column of ``board`` (default: ambient).
+
+    Tasks that already carry a ``decomposed`` event are omitted unless
+    ``include_decomposed=True``: they can never fan out again, so a caller that
+    spends an aux LLM call (or a per-tick cap slot) per id must not see them.
+    Their card stays where it is — the decomposer just stops paying for it.
+    """
+    with kbc.connect_closing(board=board) as conn:
+        ids = list_automatic_triage_ids(conn, tenant=tenant, limit=1000)
+        if include_decomposed:
+            return ids
+        return [tid for tid in ids if not has_decomposed_event(conn, tid)]
