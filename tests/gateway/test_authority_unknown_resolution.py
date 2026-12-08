@@ -13,6 +13,7 @@ from gateway.session_contract import SessionRef, Submission
 from gateway.session_controls import AuthorityConnection
 from persistence.core.errors import AuthorityRefusal
 from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.fixtures.local_recovery_probe import unstamped
 from tests.fixtures.storage_read import transcript_rows
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.waiting import async_wait_until
@@ -199,7 +200,7 @@ async def test_discarded_lost_turn_is_closed_and_never_merged_into_the_follower_
         await asyncio.to_thread(agent.run_conversation, 'FOLLOWER', conversation_history=history)
         chat = [r for r in provider.requests if 'messages' in r]
         sent = [m for m in chat[0]['messages'] if m['role'] != 'system']
-        assert [m['content'] for m in sent if m['role'] == 'user'] == ['HEAD lost in restart', 'FOLLOWER'], sent
+        assert [unstamped(m['content']) for m in sent if m['role'] == 'user'] == ['HEAD lost in restart', 'FOLLOWER'], sent
         assert sent[1] == {'role': 'assistant', 'content': PARTIAL_FAILED_TURN_NOTICE}
     finally:
         provider.shutdown()
