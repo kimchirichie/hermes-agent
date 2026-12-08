@@ -73,6 +73,24 @@ def handle_api_error(
             _provider_overflow_recovery_pending=_provider_overflow_recovery_pending, result=result,
         )
 
+    # Checkpoint 3 (§4.2): a restart pause reaches the turn BEFORE anything classifies it. The
+    # ordered monitor and the retry boundaries raise ``RestartPauseError``; ``recover_before_
+    # classification`` below can swallow an error into a retry, so this must run first. A live
+    # ordered phase reached by any other error pauses here too (a 429, an auth failure — the
+    # errors the inner stream-retry loop does not take). Gated on ``restart_ordered``: with the
+    # flag off ``pause_error`` is None and today's path runs byte-for-byte.
+    _restart_pause = None
+    try:
+        from agent.restart_soft_stop import RestartPauseError, pause_error
+
+        _restart_pause = api_error if isinstance(api_error, RestartPauseError) else pause_error(agent)
+    except Exception:
+        logger.debug("restart-pause checkpoint failed", exc_info=True)
+    if _restart_pause is not None:
+        return _verdict("return", _restart_pause_result(
+            agent, _restart_pause, messages=messages, conversation_history=conversation_history,
+            api_call_count=api_call_count))
+
     # Stop spinner silently — retry status is buffered and only flushed when every
     # retry+fallback is exhausted.
     if thinking_spinner:
@@ -238,6 +256,42 @@ def handle_api_error(
     retry_count = _ue.retry_count
     compression_attempts = _ue.compression_attempts
     return _verdict(_ue.action, _ue.result)
+
+
+def _restart_pause_result(
+    agent: Any, pause_error: Any, *, messages: Any, conversation_history: Any, api_call_count: Any,
+) -> dict[str, Any]:
+    """The turn result of an ordered restart pause, per surface (r3 reviewer note 1).
+
+    A kanban worker parks its card and exits ``kanban_restart_pause``; a gateway chat turn
+    soft-stops and exits ``soft_stop_restart_pending``, which is the marker
+    ``agent/restart_soft_stop.py::is_soft_stop_result`` keys the ``resume_pending`` write on.
+    Nothing else runs: the response in flight is dropped, so no tool call executes.
+    """
+    from agent.message_sanitization import close_interrupted_tool_sequence
+    from agent.restart_soft_stop import EXIT_REASON as SOFT_STOP_EXIT_REASON, SURFACE_KANBAN
+
+    if getattr(pause_error, "surface", SURFACE_KANBAN) == SURFACE_KANBAN:
+        from agent.kanban_restart_pause import EXIT_REASON as PAUSE_EXIT_REASON, pause_run
+        pause_run(messages)
+        exit_reason = PAUSE_EXIT_REASON
+        text = "Paused for a gateway restart: this card's run was parked; it resumes after the restart."
+    else:
+        exit_reason = SOFT_STOP_EXIT_REASON
+        text = "Paused for a gateway restart: this turn stopped at a safe point and resumes after the restart."
+    try:
+        close_interrupted_tool_sequence(messages, text, stopped=True)
+        agent._persist_session(messages, conversation_history)
+    except Exception:
+        logger.warning("restart pause: closing/persisting the interrupted turn failed", exc_info=True)
+    try:
+        agent.clear_interrupt(hard_cancel=True)
+    except Exception:
+        logger.debug("restart pause: clearing the interrupt flag failed", exc_info=True)
+    return {
+        "final_response": text, "messages": messages, "api_calls": api_call_count,
+        "completed": False, "interrupted": True, "turn_exit_reason": exit_reason,
+    }
 
 
 def _is_local_validation_error(api_error: Any) -> bool:
