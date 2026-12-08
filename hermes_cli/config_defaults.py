@@ -6,6 +6,8 @@ docs of config.yaml.
 
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
+from hermes_cli.config_defaults_restart import restart_defaults
+from hermes_cli.config_defaults_wake_word import WAKE_WORD_DEFAULTS
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_schema import (
     AttachmentsSection,
@@ -99,12 +101,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # inherit restart_drain_timeout's 0 (#82161, #132989). Clamped to the shutdown-watchdog
         # leash minus teardown headroom (~50s unless TimeoutStopSec is raised). 0 = opt out.
         "cron_drain_timeout": 30,
-        # In-band restart (/restart, SIGUSR1, `hermes update`) is "restart when idle": the gateway
-        # keeps serving (new turns, notices, delegation completions) and restarts at the first moment
-        # no work is in flight. Live work is never interrupted on a timer: each time this many seconds
-        # pass with work still running, a WARNING names every unit and the wait continues. Only a
-        # forced restart (`pause-for-update` with force) or SIGTERM stops live work.
-        "restart_after_turn_timeout": 1800,
+        # Graceful-restart budgets: phased + ordered (hermes_cli/config_defaults_restart.py).
+        **restart_defaults(),
+        # Soft stop for chat turns while an in-band restart is pending: a gateway turn that sees
+        # ``restart_requested`` in gateway_state.json finishes the tool call it is in and stops
+        # before its next iteration instead of holding "restart when idle" open for a long tool
+        # loop. The gateway marks the session ``resume_pending`` and boot auto-continue finishes
+        # the work. Only chat turns (gateway sessions) are affected; cron, delegations, api_server
+        # runs and kanban workers keep their own behaviour. false = pre-soft-stop behaviour.
+        "restart_soft_stop_turns": True,
         # Max seconds a submitted prompt waits for the deferred agent build (MCP discovery, model
         # metadata, skills scan) before failing visibly. The prompt is delivered as soon as the
         # build completes (progress notice past 30s), so this only fires on a hung build. Raise for
@@ -338,6 +343,25 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "daytona_image": DEFAULT_SANDBOX_IMAGE,
         "vercel_image": DEFAULT_VERCEL_IMAGE,  # vercel_sandbox backend only: a Vercel-managed or VCR image
         "vercel_runtime": "",  # deprecated by Vercel; a legacy runtime pin (node24 | node22 | python3.13) overrides vercel_image
+        # vercel_sandbox backend only: host path (absolute or relative to the profile home) to a bash
+        # script uploaded and run inside every fresh sandbox before the agent's first command.
+        # "" disables it. Credentials arrive as terminal.credential_files, never as arguments.
+        "vercel_setup_script": "",
+        "vercel_setup_timeout": 300,  # seconds; the setup script is killed and the task fails loudly
+        # vercel_sandbox backend only: lifetime of the snapshot Vercel keeps when a sandbox stops,
+        # as a <number><unit> duration (s m h d w y). Vercel allows 0 (never expire) or 1 day to
+        # 10 years, and its default is 30 days. Stopped ephemeral sandboxes crowded the project
+        # snapshot quota into an HTTP 402, so the default is the shortest value Vercel accepts.
+        # A persistent filesystem keeps the platform default, since the task restores its own
+        # snapshot later. "" leaves Vercel's default in place for ephemeral sandboxes too.
+        "vercel_snapshot_expiration": "1d",
+        # vercel_sandbox backend only: how long a sandbox may LIVE, as a <number><unit> duration
+        # (s m h d w y, 1 minute to 24 hours). This is not terminal.timeout (one command) and not
+        # idle-based: Vercel stops the box when the limit is reached, even mid-process, and Hermes
+        # then creates a fresh one — losing everything outside $HOME/.hermes. The platform default
+        # is 5 minutes, which cut off real turns, so 45m (the Hobby plan's session ceiling) is sent
+        # explicitly. "" sends no limit at all, i.e. the platform's 5 minutes.
+        "vercel_execution_time_limit": "45m",
         # Container limits (docker, modal, daytona, vercel_sandbox, container plugin backends; not local/ssh).
         "container_cpu": 1,
         "container_memory": 5120,       # MB (default 5GB)
@@ -1197,38 +1221,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     # "Hey Hermes" hands-free wake word: always-on, on-device hotword detection that starts a fresh
     # voice session. Off by default; toggle with /wake.
-    "wake_word": {
-        "enabled": False,
-        "surface": "auto",  # eligible surface: "auto" (first claimant) | "cli" | "tui" | "gui"
-        "input_device": None,  # PortAudio input device index/name; null = process default
-        "capture": "auto",  # auto | local | client (desktop streams mic via wake.feed)
-        # auto: first platform-supported engine (openwakeword, sherpa, porcupine).
-        # Explicit choices stay pinned. Porcupine needs PORCUPINE_ACCESS_KEY.
-        "provider": "auto",
-        # sherpa: this IS the detected phrase; other engines: cosmetic label (detection is keyed by
-        # the model/keyword below)
-        "phrase": "hey hermes",
-        "sensitivity": 0.6,  # 0.0-1.0 threshold, consistent across engines (higher = stricter)
-        # openWakeWord/pyopen-wakeword only: consecutive over-threshold frames to fire (higher = fewer
-        # false triggers, more latency; 1 = single-frame)
-        "confirmation_frames": 3,
-        "start_new_session": True,  # fresh session on wake vs. continue the current one (detached-spawn: ok — a config key)
-        # sherpa only: listen for every wake-enabled profile's phrase and route to it
-        "profile_routing": True,
-        "openwakeword": {
-            # "hey_hermes" | built-in openWakeWord name ("hey_jarvis", "alexa", ...) | path to a
-            # custom .tflite model
-            "model": "hey_hermes",
-        },
-        "sherpa": {
-            # sherpa-onnx KWS model dir; empty = auto-download the small English zipformer
-            "model_dir": "",
-        },
-        "porcupine": {
-            # built-in keyword ("jarvis", "computer", ...) or path to a custom .ppn
-            "keyword": "jarvis",
-        },
-    },
+    "wake_word": WAKE_WORD_DEFAULTS,
 
     "human_delay": {"mode": "off", "min_ms": 800, "max_ms": 2500},
 
@@ -1855,13 +1848,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # on a 1 GiB VM. On hosts where total memory can't be read (macOS/Windows), unset falls back to no
         # cap. Set an explicit value to override the derived default in either direction.
         "max_in_progress": None,
-        # Per-profile cap: positive int = no single profile runs more than N workers even if the
-        # global caps allow; blocked tasks defer to the next tick. None = no per-profile cap. Useful
-        # when fan-out would saturate one profile's model/API quota/browser pool.
+        # Per-profile cap: positive int = no single profile runs more than N workers (counted across
+        # all boards) even if the global caps allow; blocked tasks defer to the next tick. A mapping
+        # caps per profile, e.g. {free-coder: 2, fast-coder: 8, default: 4}; "default" covers unlisted
+        # profiles, without it they are uncapped. None = no per-profile cap.
         # Unset (None) means "no per-profile cap" — backward-compatible with existing installs. Useful for
         # fan-out workflows that would otherwise saturate one profile's local model / API quota / browser
         # pool while leaving other profiles idle. See #21582.
         "max_in_progress_per_profile": None,
+        # Shared group caps across ALL boards: {name: {profiles: [...], max: N}}. Members share one
+        # running budget, e.g. every profile that hits the same local model server. None = no groups.
+        "group_caps": None,
         # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
         # this home's dispatcher may claim (list or comma-separated string). None = any existing
         # profile is claimable. Set = fail-closed (an empty list claims nothing). Every home has a

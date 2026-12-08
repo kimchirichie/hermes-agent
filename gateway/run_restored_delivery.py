@@ -46,6 +46,7 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None) 
                 tripped = False
             runner._restart_loop_tripped = tripped
         if tripped:
+            runner._restart_loop_guard_tripped = True
             return None
     return candidates
 

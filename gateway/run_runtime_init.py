@@ -31,6 +31,9 @@ class GatewayRuntimeInitMixin:
         self._stop_requested_by_signal = False
         self._launchd_exit_timeout_s = self._load_launchd_exit_timeout(self._restart_drain_timeout)
         self._restart_after_turn_timeout = self._load_restart_after_turn_timeout()
+        from gateway.restart_phases import load_phase_settings
+        self._restart_phase_settings = load_phase_settings()
+        self._restart_phased = self._restart_phase_settings is not None
         self._cron_drain_timeout = self._load_cron_drain_timeout()
         self._signal_interrupt_grace_timeout = self._load_signal_interrupt_grace_timeout()
         self._provider_routing = self._load_provider_routing()
@@ -67,6 +70,10 @@ class GatewayRuntimeInitMixin:
         self._restart_requested = self._signal_initiated_shutdown = self._restart_task_started = False
         self._restart_detached = self._restart_via_service = self._detached_restart_helper_started = False
         self._restart_command_source: Optional[SessionSource] = None
+        # Sessions whose turn stopped at a step boundary for a pending restart. Their resume_pending
+        # marker was written by the turn-persistence path, and the shutdown drain must not clear it
+        # as if the turn had finished on its own.
+        self._restart_soft_stop_sessions: set[str] = set()
         # Construction clock: bounds the /restart redelivery guard's window (missing dedup marker = stale).
         self._startup_time: float = time.time()
         # True when booted from a chat /restart (.restart_notify.json existed). One-shot signal so the

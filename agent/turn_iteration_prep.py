@@ -10,6 +10,7 @@ imports ``agent.conversation_loop`` at module level (cycle)."""
 from __future__ import annotations
 
 import logging
+import os
 import random
 import sys
 from contextlib import suppress
@@ -18,6 +19,7 @@ from typing import Any, Dict, List, Tuple
 
 from agent.display import KawaiiSpinner
 from agent.interrupt_control import interrupt_issuer, interrupted_during_api_call_reason
+from agent.restart_soft_stop import EXIT_REASON as _RESTART_SOFT_STOP_EXIT_REASON, soft_stop_requested
 from agent.route_verdicts import route_visit
 from agent.turn_context_compaction import _reanchor
 from agent.turn_truncation import boosted_output_cap
@@ -385,7 +387,8 @@ def announce_api_call(
 @dataclass
 class IterationStart:
     """``action``: ``"fallthrough"`` (run the iteration) or ``"break"`` (turn ends: interrupt,
-    review input budget or iteration budget exhausted — ``_turn_exit_reason`` set)."""
+    pending restart soft stop, review input budget or iteration budget exhausted —
+    ``_turn_exit_reason`` set)."""
 
     action: str
     original_user_message: Any
@@ -442,6 +445,31 @@ def begin_iteration(
         if not agent.quiet_mode:
             agent._safe_print("\n⚡ Breaking out of tool loop due to interrupt...")
         return _verdict("break")
+
+    # A pending graceful restart (gateway_state.json ``restart_requested``) stops the turn HERE,
+    # between iterations: the tool call this turn was in has completed, no new provider call is
+    # issued, and the turn exits interrupted so the gateway keeps/writes ``resume_pending`` and
+    # boot auto-continue finishes the work. Never interrupts live work (a tool mid-flight runs to
+    # its end), never stops a turn that has not started yet (a message admitted during the wait
+    # still gets served), and cron, delegation and kanban runs are not eligible for it.
+    if api_call_count > 0 and soft_stop_requested(agent):
+        interrupted = True
+        _turn_exit_reason = _RESTART_SOFT_STOP_EXIT_REASON
+        if not agent.quiet_mode:
+            agent._safe_print(
+                "\n⏸️  Stopping at this step boundary: a gateway restart is pending; "
+                "the turn resumes after the restart."
+            )
+        return _verdict("break")
+
+    # A kanban worker under a published restart phase pauses its card here, before the next provider call.
+    if os.environ.get("HERMES_KANBAN_TASK") and api_call_count > 0:
+        from agent.kanban_restart_pause import EXIT_REASON as _PAUSE_REASON, pause_requested, pause_run
+        if pause_requested(agent):
+            pause_run(messages)
+            interrupted = True
+            _turn_exit_reason = _PAUSE_REASON
+            return _verdict("break")
 
     # Aggregate input budget for detached auxiliary forks bounds the whole review, not
     # each request; checked between iterations so the crossing request's writes landed.

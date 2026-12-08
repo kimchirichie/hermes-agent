@@ -201,6 +201,10 @@ def effective_stop_drain_timeout(runner: object) -> float:
     from bare doubles that are not ``GatewayRunner`` instances.
     """
     drain = getattr(runner, "_restart_drain_timeout", DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT)
+    deadline_at = getattr(runner, "_restart_deadline_at", None)
+    if getattr(runner, "_restart_phased", False) and deadline_at is not None:
+        import time
+        drain = min(drain, max(0.0, deadline_at - time.monotonic()))  # the request's deadline bounds the drain
     if not getattr(runner, "_stop_requested_by_signal", False):
         return drain
     return resolve_launchd_capped_drain(drain, getattr(runner, "_launchd_exit_timeout_s", None))

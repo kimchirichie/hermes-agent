@@ -1487,6 +1487,24 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             raise TimeoutError("Codex Responses stream request retired before retry")
         if agent._interrupt_requested:
             raise InterruptedError("Agent interrupted before Codex stream retry")
+        if attempt > 0:
+            # The ordered restart's pause at the codex retry boundary: raise, never open attempt 2.
+            # This loop runs on ``_NonStreamRequest``'s WORKER thread, not the caller's:
+            # ``run_codex_stream`` is reached through ``_stream_codex_passthrough`` →
+            # ``agent._interruptible_api_call`` → ``interruptible_api_call`` →
+            # ``_NonStreamRequest(agent, api_kwargs).run()``. Raising is still the right shape here
+            # (unlike the streamer's checkpoint 3b) because ``_NonStreamRequest._call``'s
+            # ``except Exception`` stores this error in ``result["error"]`` and ``run()`` re-raises
+            # it on the caller's thread, which is what reaches ``_run_api_retry_loop``'s
+            # ``except Exception`` and lets the turn-level checkpoint 3 pause. The inline
+            # ``direct_api_call`` path (cron, delegated children) has no such thread hop.
+            # A codex turn is a chat turn when it is gateway-eligible, so the error's surface is
+            # resolved there; ``pause_error`` decides whether the phase applies at all.
+            from agent.restart_soft_stop import pause_error
+
+            _codex_pause = pause_error(agent)
+            if _codex_pause is not None:
+                raise _codex_pause
         if attempt > 0 and watchdog_state is not None and watchdog_state.phase_aware:
             # One origin for the whole physical attempt: lifecycle frames may change
             # diagnostics, but cannot restart the first-progress budget.

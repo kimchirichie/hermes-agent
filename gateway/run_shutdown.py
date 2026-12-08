@@ -156,6 +156,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         api_live: int = 0
 
         def elapsed(self) -> float:
+            # ``started_at`` is set by ``_stop_begin_teardown``, after the kanban park phase logs.
             return 0.0 if self.started_at is None else time.monotonic() - self.started_at
 
     # Active-work accounting
@@ -1591,6 +1592,46 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             GatewayShutdownMixin._stop_kill_tool_subprocesses, phase
         )
 
+    async def _stop_park_kanban_runs(self, ctx: GatewayShutdownMixin._StopContext) -> None:
+        """Park in-flight kanban runs as ``interrupted`` before their workers are killed.
+
+        Kanban workers are children of this process: the drain below does not count them (they are
+        detached ``hermes chat -q`` subprocesses, not session authorities), and the process sweep
+        that follows kills them mid-turn. Left to the crash sweep, each of those deaths booked
+        ``crashed``, charged the card's retry budget and could trip the breaker — one restart
+        auto-blocked a dozen cards.
+
+        Parking here, while this process is still alive to write the board, is the kanban analogue
+        of ``cron.scheduler.mark_running_jobs_interrupted`` at the same shutdown step: the run ends
+        ``interrupted``, the card returns to its retry lane, ``consecutive_failures`` is untouched.
+        Best-effort: a DB failure must never block a shutdown, and the crash sweep's
+        owner-attribution still books anything this misses.
+        """
+        def _park() -> list:
+            from hermes_cli.kanban_shutdown_park import park_owned_runs_best_effort
+            reason = "gateway restart" if self._restart_requested else "gateway shutdown"
+            if getattr(self, "_restart_phased", False):
+                from gateway.restart_phases import FORCE_HANDOFF
+                return park_owned_runs_best_effort(reason, handoff=FORCE_HANDOFF)
+            return park_owned_runs_best_effort(reason)
+
+        def _run() -> None:
+            parked = _park()
+            if parked:
+                logger.warning(
+                    "Shutdown phase: parked %d in-flight kanban run(s) as interrupted before "
+                    "killing their workers (+%.2fs): %s",
+                    len(parked), ctx.elapsed(),
+                    ", ".join(f"{p['board']}/{p['task_id']}" for p in parked[:10]),
+                )
+
+        try:
+            await asyncio.wait_for(asyncio.to_thread(_run), timeout=15.0)
+        except TimeoutError:
+            logger.warning("Shutdown phase: kanban parking timed out after 15s — continuing teardown")
+        except Exception as exc:
+            logger.warning("Shutdown phase: kanban parking skipped (%s)", exc)
+
     async def _stop_begin_teardown(self, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Flag teardown, stop room worker/watchdog, notify sessions."""
         logger.info("Stopping gateway%s...", " for restart" if self._restart_requested else "")
@@ -1667,9 +1708,12 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         if ctx.timed_out:
             return
         # Graceful drain: clear the pre-drain resume_pending markers so sessions that finished
-        # during the drain window don't carry a stale flag.
+        # during the drain window don't carry a stale flag. A session whose turn stopped itself
+        # for the pending restart did NOT finish — its marker (written at the step boundary) is
+        # what boot auto-continue resumes from, so it is kept.
+        _soft_stopped = getattr(self, "_restart_soft_stop_sessions", None) or set()
         for _sk in _pre_drain_keys:
-            if _sk not in self._running_agents:
+            if _sk not in self._running_agents and _sk not in _soft_stopped:
                 try:
                     await self.async_session_store.clear_resume_pending(_sk)
                 except Exception as _e:
@@ -1985,6 +2029,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx), exit_code=1,
             )
         with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
+            await GatewayShutdownMixin._stop_park_kanban_runs(self, ctx)
             await GatewayRunner._stop_begin_teardown(self, ctx)
             timeout = effective_stop_drain_timeout(self)
             if timeout < self._restart_drain_timeout:
