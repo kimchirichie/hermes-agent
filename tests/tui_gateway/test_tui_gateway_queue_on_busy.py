@@ -626,12 +626,14 @@ def test_busy_image_prompts_keep_b_and_c_attachments_in_submission_order(monkeyp
 
     replies = dispatched[0][3].pop("goal_reply")
     assert [text for _, text in replies] == ["B", "C"]
+    from gateway.session_surface import turn_mode as _turn_mode
+
     assert dispatched == [
         (
             "drain-b",
             "sid",
             "B\n\nC",
-            {"image_paths": ["/tmp/b.png", "/tmp/c.png"], "queued_prompt_generation": 0},
+            {"image_paths": ["/tmp/b.png", "/tmp/c.png"], "queued_prompt_generation": 0, "mode": _turn_mode()},
         ),
     ]
 

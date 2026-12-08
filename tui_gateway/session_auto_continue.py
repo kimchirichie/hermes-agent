@@ -160,13 +160,14 @@ def _has_reply_target(display_metadata: object) -> bool:
 def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[str] | None = None,
                     turn_author: dict | None = None,
                     display_metadata: dict | None = None, automatic: bool = False,
-                    goal_resume: str | None = None) -> dict | None:
+                    goal_resume: str | None = None, mode: Any = None) -> dict | None:
     """Queue a message for the next turn. Text-only arrivals share a slot and merge losslessly (like the
     consecutive-user merge in ``repair_message_sequence``); image-bearing, authored and quote-reply ones stay
     separate envelopes so attachment chronology, the sender and the reply target survive. ``transport`` is
-    pinned so the drained turn streams to its sender. Returns the envelope dict the text landed in (the
-    merged head on a merge) so the caller can attach durable state to it; None when the text was dropped as
-    a duplicate."""
+    pinned so the drained turn streams to its sender. ``mode`` is the submitting turn's own mode (``TurnMode``)
+    and rides the envelope, so a voice submit queued behind a text turn still drains as MODE=voice instead of
+    flipping a session-wide surface. Returns the envelope dict the text landed in (the merged head on a merge)
+    so the caller can attach durable state to it; None when the text was dropped as a duplicate."""
     image_paths = list(image_paths or [])
     # Scrub live-turn self-duplicates first so the text merge below can't glue "{original}\n\n{later}" and re-fire the
     # original after a correction settles.
@@ -181,7 +182,8 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
               **({"_automatic": True} if automatic else {}),
               **({"goal_resume": goal_resume} if goal_resume else {}),
               **({"turn_author": turn_author} if turn_author else {}),
-              **({"_queued_display_metadata": dict(display_metadata)} if display_metadata else {})}
+              **({"_queued_display_metadata": dict(display_metadata)} if display_metadata else {}),
+              **({"mode_v1": mode.committed()} if mode is not None and mode.committed() else {})}
     existing = session.get("queued_prompt")
     if (existing and text_only and not turn_author and not display_metadata
             and not goal_resume and not existing.get("goal_resume")
@@ -192,12 +194,26 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
             and not session.get("queued_prompts")):
         prev = existing["text"]
         existing["text"] = f"{prev}\n\n{text}" if prev and text else (prev or text)
+        # The latest message decides the mode: a typed follow-up merged onto a voice envelope
+        # (or the reverse) must drain as the mode of the message that arrived last, never as the
+        # envelope's earlier one.
+        if mode is not None:
+            if mode.committed():
+                existing["mode_v1"] = mode.committed()
+            else:
+                existing.pop("mode_v1", None)
         return existing
     if existing:
         session.setdefault("queued_prompts", []).append(queued)
     else:
         session["queued_prompt"] = queued
     return queued
+
+
+def _queued_mode(queued: dict):
+    """A queued envelope's own mode (``mode_v1``); an envelope from before the mode field is text."""
+    from gateway.session_surface import turn_mode_from_committed
+    return turn_mode_from_committed(queued.get("mode_v1"))
 
 
 def _sanitize_queued_entry_vs_inflight_user(entry: Any, original: str) -> dict | None:
@@ -527,11 +543,13 @@ def _replace_batch_user_rows(session: dict, batch: list[dict], text: Any, displa
 
 def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any, queued: bool = False,
                         turn_author: dict | None = None, display_kind: str | None = None,
-                        display_metadata: dict | None = None, goal_resume: str | None = None) -> dict | None:
+                        display_metadata: dict | None = None, goal_resume: str | None = None,
+                        turn_mode: Any = None) -> dict | None:
     """Apply ``display.busy_input_mode`` to a mid-turn prompt instead of rejecting it (rejection made clients busy-retry
     and drop sends): ``interrupt`` (default) → redirect, falling back to hard interrupt + queue; ``queue`` → queue only;
     ``steer`` → inject after the current atomic action. ``queued=True`` (client queue drain) forces queue mode: a "run
-    after" message must NEVER become a live correction."""
+    after" message must NEVER become a live correction. ``turn_mode`` is this submit's own mode and rides the queue
+    envelope so the drained turn is stamped and noted from its own facts."""
     from agent.reply_quote import REPLY_METADATA_KEY
     submitted_at = time.time()  # ty: ignore[unresolved-reference]  # server globals
     mode = "queue" if queued or goal_resume else _load_busy_input_mode()
@@ -580,7 +598,8 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
                 session["attached_media"] = claimed_media + list(session.get("attached_media") or [])
             return None
         envelope = _enqueue_prompt(session, text, transport, image_paths=image_paths, turn_author=turn_author,
-                                   display_metadata=display_metadata, automatic=bool(display_kind), goal_resume=goal_resume)
+                                   display_metadata=display_metadata, automatic=bool(display_kind),
+                                   goal_resume=goal_resume, mode=turn_mode)
         # Durable AT ACCEPT (not when the turn runs): a cold resume sees the queued message and a
         # backend restart cannot lose it. Lives on the envelope, never the shared session slot.
         if envelope is not None:
@@ -676,8 +695,10 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
     dispatch_failed = accepted = False
     try:
         if not use_compute_host:
-            accepted = _run_prompt_submit(rid, sid, session, text, **kwargs, **author_kwargs)
-        elif (resp := _submit_prompt_to_compute_host(rid, sid, session, text, **kwargs)).get("error"):
+            accepted = _run_prompt_submit(rid, sid, session, text, mode=_queued_mode(batch[-1]),
+                                          **kwargs, **author_kwargs)
+        elif (resp := _submit_prompt_to_compute_host(rid, sid, session, text, mode=_queued_mode(batch[-1]),
+                                                     **kwargs)).get("error"):
             with session["history_lock"]:
                 session["running"] = False
                 _clear_inflight_turn(session)

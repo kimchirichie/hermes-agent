@@ -42,6 +42,7 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import os
 import threading
 import urllib.error
 import urllib.request
@@ -64,6 +65,7 @@ from speech.voice.live_auth import LiveCredential
 from speech.voice.live_policy import (
     LIVE_PERSONA,
     MissingLiveCredential,
+    VOICE_LIVE_TURN_NOTE,
     voice_live_turn_note,  # re-exported: the tools.voice_live compat move resolves it here
     voice_section,
 )
@@ -71,6 +73,8 @@ from tools import managed_tool_gateway, tool_backend_helpers
 
 logger = logging.getLogger(__name__)
 
+GPT_LIVE_MODE = "gpt-live"
+CHAINED_MODE = "chained"
 # The model a call runs when ``voice.gpt_live.model`` is unset, per credential: an OpenAI key keeps
 # gpt-live-1.1, Nous credits run gpt-live-1.2 (same audio price; the gateway refuses its video), and
 # the ChatGPT sign-in always sends ``CHATGPT_LIVE_MODEL``. A set model wins on the key and on Nous.
@@ -79,7 +83,13 @@ NOUS_LIVE_MODEL = "gpt-live-1.2"
 # Suggestions for the model field (free text stays allowed): newest first, gpt-live-1 is deprecated.
 GPT_LIVE_MODELS = ("gpt-live-1.2", "gpt-live-1.1", "gpt-live-1")
 DEFAULT_LIVE_VOICE = "cedar"
+# Milliseconds before GPT-Live speaks its own acknowledgement of a delegation. The API rejects
+# anything above 800 (400 "Expected a value <= 800"), so a longer wait cannot be configured here.
+ACKNOWLEDGEMENT_DELAY_MS = 800
 DEFAULT_LIVE_BASE_URL = "https://api.openai.com/v1"
+# A Cloudflare-fronted base_url (e.g. the LiteLLM HTTPS gateway) bans Python-urllib's default
+# signature with "error code: 1010", which looks exactly like a revoked key. Name the caller.
+LIVE_USER_AGENT = "Hermes-Conduit-Live/1.0"
 # Voices the vendor lists for GPT-Live (live-conversations guide) plus the realtime defaults it
 # accepts; free text stays allowed for custom voices.
 GPT_LIVE_VOICES = (
@@ -87,9 +97,79 @@ GPT_LIVE_VOICES = (
     "bossa", "tempo", "beacon", "delta", "cinder",
 )
 
-def _live_section(voice: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    section = (voice if voice is not None else voice_section()).get("gpt_live")
+def _gpt_live_block(voice: dict[str, Any]) -> dict[str, Any]:
+    section = voice.get("gpt_live")
     return section if isinstance(section, dict) else {}
+
+
+def live_engines(voice: Optional[dict[str, Any]] = None) -> list[dict[str, str]]:
+    """The named GPT-Live-compatible servers a profile offers (``voice.gpt_live.engines``), in order.
+
+    Each entry overrides the shared ``gpt_live`` block (model, voice, base_url, instructions_file),
+    so the credential and anything an entry leaves out stay shared. No entries means one plain engine.
+    """
+    engines = _gpt_live_block(voice if voice is not None else voice_section()).get("engines")
+    if not isinstance(engines, dict):
+        return []
+    return [{"id": str(key), "label": str((entry or {}).get("label") or key)}
+            for key, entry in engines.items() if isinstance(entry, dict)]
+
+
+_PRESET_KEYS = {"elevenlabs": "ELEVENLABS_API_KEY", "groq": "GROQ_API_KEY", "mistral": "MISTRAL_API_KEY", "xai": "XAI_API_KEY"}
+
+
+def chained_presets(voice: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
+    """The named speech-to-text + text-to-speech pairs a profile offers (``voice.chained_presets``), in order."""
+    presets = (voice if voice is not None else voice_section()).get("chained_presets")
+    if not isinstance(presets, dict):
+        return []
+    return [{"id": str(key), "label": str((entry or {}).get("label") or key), **entry}
+            for key, entry in presets.items() if isinstance(entry, dict)]
+
+
+def selected_chained_preset(voice: Optional[dict[str, Any]] = None) -> Optional[str]:
+    voice = voice if voice is not None else voice_section()
+    ids = [preset["id"] for preset in chained_presets(voice)]
+    chosen = str(voice.get("chained_preset") or "").strip()
+    return chosen if chosen in ids else (ids[0] if ids else None)
+
+
+def _preset_availability(preset: dict[str, Any]) -> Optional[str]:
+    """``None`` when every provider the preset names has its key, else a short reason."""
+    for side in ("stt", "tts"):
+        provider = str((preset.get(side) or {}).get("provider") or "").strip().lower()
+        env_var = _PRESET_KEYS.get(provider)
+        if env_var and not tool_backend_helpers.resolve_provider_secret(env_var, provider):
+            return f"no {provider} key for this profile ({env_var})"
+    return None
+
+
+def chained_rows(voice: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
+    rows = []
+    for preset in chained_presets(voice):
+        reason = _preset_availability(preset)
+        rows.append({"id": preset["id"], "label": preset["label"], "available": reason is None, "reason": reason})
+    return rows
+
+
+def selected_live_engine(voice: Optional[dict[str, Any]] = None) -> Optional[str]:
+    """The engine ``voice.gpt_live.engine`` names, else the first one; ``None`` when none are configured."""
+    voice = voice if voice is not None else voice_section()
+    ids = [engine["id"] for engine in live_engines(voice)]
+    if not ids:
+        return None
+    chosen = str(_gpt_live_block(voice).get("engine") or "").strip()
+    return chosen if chosen in ids else ids[0]
+
+
+def _live_section(voice: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    voice = voice if voice is not None else voice_section()
+    block = _gpt_live_block(voice)
+    engine = selected_live_engine(voice)
+    if engine is None:
+        return block
+    overrides = {k: v for k, v in block["engines"][engine].items() if k != "label"}
+    return {**{k: v for k, v in block.items() if k not in ("engines", "engine")}, **overrides}
 
 
 # The ChatGPT sign-in's live model and voices (Codex's voice catalog; the API voices above are refused).
@@ -159,6 +239,23 @@ def _api_key(live: dict[str, Any]) -> Optional[LiveCredential]:
     return LiveCredential(key, base_url, live_auth.KIND_API_KEY, SOURCE_API_KEY, env_var) if key else None
 
 
+def _is_custom_endpoint(base_url: str) -> bool:
+    """A self-hosted GPT-Live-compatible server (``voice.gpt_live.base_url``) needs no OpenAI key."""
+    return base_url.rstrip("/") != DEFAULT_LIVE_BASE_URL
+
+
+def _read_instructions_file(path: str) -> str:
+    """Persona text from disk, so a long prompt can live in markdown instead of config."""
+    expanded = os.path.expanduser(path.strip())
+    try:
+        with open(expanded, "r", encoding="utf-8-sig") as handle:
+            return handle.read().strip()
+    except OSError as exc:
+        logger.warning("voice.gpt_live.instructions_file unreadable (%s): %s; "
+                       "falling back to voice.gpt_live.instructions", expanded, exc)
+        return ""
+
+
 @dataclass(frozen=True)
 class _NousLogin:
     credential: Optional[LiveCredential] = None
@@ -219,7 +316,13 @@ class _Credentials:
 
 def _resolve_credentials(live: dict[str, Any], *, read_only: bool = False) -> _Credentials:
     """Every credential under ``voice.gpt_live.auth`` (``speech.voice.live_auth``), and the ones to
-    try in order. ``read_only`` (status) never refreshes or adopts a sign-in."""
+    try in order. ``read_only`` (status) never refreshes or adopts a sign-in.
+    A custom ``voice.gpt_live.base_url`` bypasses subscriptions and routes directly."""
+    base_url = str(live.get("base_url") or DEFAULT_LIVE_BASE_URL).strip().rstrip("/")
+    if _is_custom_endpoint(base_url):
+        explicit = str(live.get("api_key") or "").strip()
+        key = LiveCredential(explicit, base_url, live_auth.KIND_API_KEY, SOURCE_CONFIG, SOURCE_CONFIG)
+        return _Credentials(live_auth.AUTH_API_KEY, [key], None, key, _NousLogin())
     preference = live_auth.auth_preference(live, live_auth.AUTH_MODES_WITH_NOUS)
     uses = live_auth.kinds(preference)
     sign_in = _chatgpt_sign_in(read_only) if read_only or live_auth.KIND_SUBSCRIPTION in uses else None
@@ -244,11 +347,17 @@ def _chatgpt_voice(live: dict[str, Any]) -> str:
 
 def live_instructions(live: Optional[dict[str, Any]] = None, voice: Optional[dict[str, Any]] = None) -> str:
     """The live persona plus the user's ``voice.instructions`` (every voice conversation) and
-    ``voice.gpt_live.instructions`` (this mode only)."""
+    ``voice.gpt_live.instructions_file`` / ``voice.gpt_live.instructions`` (this mode only)."""
     voice = voice if voice is not None else voice_section()
     live = live if live is not None else _live_section(voice)
-    extras = [voice_instructions(voice), str(live.get("instructions") or "").strip()]
-    return "\n\n".join([LIVE_PERSONA, *(extra for extra in extras if extra)])
+    extra = ""
+    file_path = str(live.get("instructions_file") or "").strip()
+    if file_path:
+        extra = _read_instructions_file(file_path)
+    if not extra:
+        extra = str(live.get("instructions") or "").strip()
+    extras = [voice_instructions(voice), extra]
+    return "\n\n".join([LIVE_PERSONA, *(item for item in extras if item)])
 
 
 def gpt_live_status(voice: dict[str, Any]) -> dict[str, Any]:
@@ -262,6 +371,10 @@ def gpt_live_status(voice: dict[str, Any]) -> dict[str, Any]:
                                   creds.nous.credential),
         # "refresh": an expired Nous login the next call refreshes; "ready": a verified one.
         "nous_login": ("refresh" if creds.nous.refresh else "ready") if creds.nous.credential else None,
+        "engine": selected_live_engine(voice),
+        "live_engines": live_engines(voice),
+        "chained": chained_rows(voice),
+        "chained_preset": selected_chained_preset(voice),
         "model": live_model(live, first),
         "voice": _chatgpt_voice(live) if subscription else _api_voice(live),
     }
@@ -291,7 +404,7 @@ def build_session_config(history: Optional[list] = None, kind: Optional[str] = N
         "model": live_model(live, kind),
         "instructions": live_instructions(live, voice),
         "audio": {"output": {"voice": _voice_param(live)}},
-        "delegation": {"type": "client"},
+        "delegation": {"type": "client", "acknowledgement_delay_ms": ACKNOWLEDGEMENT_DELAY_MS},
     }
     if history:
         config["input"] = history
@@ -325,15 +438,16 @@ def _chatgpt_call(cred: LiveCredential, sdp_offer: str, history: Optional[list],
     return {"session": {"id": location.rstrip("/").rsplit("/", 1)[-1] or call_id},
             "transport": {"type": "webrtc", "sdp": answer}, "protocol": CHATGPT_WIRE_PROTOCOL}
 
-
 def _api_session(cred: LiveCredential, sdp_offer: str, history: Optional[list], timeout_s: float) -> dict[str, Any]:
     body = json.dumps({
         "session": build_session_config(history, cred.kind),
         "transport": {"type": "webrtc", "sdp": sdp_offer},
     }).encode("utf-8")
+    headers = {"Content-Type": "application/json", "User-Agent": LIVE_USER_AGENT}
+    if cred.bearer:
+        headers["Authorization"] = f"Bearer {cred.bearer}"
     req = urllib.request.Request(
-        f"{cred.base_url}/live/sessions", data=body, method="POST",
-        headers={"Authorization": f"Bearer {cred.bearer}", "Content-Type": "application/json"})
+        f"{cred.base_url}/live/sessions", data=body, method="POST", headers=headers)
     with open_credentialed_url(req, timeout=timeout_s) as resp:
         return json.loads(resp.read().decode("utf-8"))
 

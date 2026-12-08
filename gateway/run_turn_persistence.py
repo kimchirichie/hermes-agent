@@ -12,6 +12,9 @@ import queue
 import threading
 import time
 from agent.i18n import t
+from agent.restart_soft_stop import (
+    RESUME_REASON as RESTART_SOFT_STOP_RESUME_REASON, is_soft_stop_result,
+)
 from agent.turn_failure_copy import failed_turn_notice
 from session_rules.turns import FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, PARTIAL_FAILED_TURN_NOTICE
 from agent.session_activity import format_iteration_progress
@@ -167,6 +170,22 @@ class GatewayTurnPersistenceMixin:
             time.time() - _msg_start_time, agent_result.get("api_calls", 0), len(response),
         )
 
+        # A turn that stopped itself at a step boundary for a pending restart has NO other writer
+        # of its recovery marker: the shutdown drain only marks sessions still running when it
+        # starts. Write it here, before the shutdown-time clear below (which runs only on success).
+        if session_key and is_soft_stop_result(agent_result):
+            try:
+                await self.async_session_store.mark_resume_pending(
+                    session_key, RESTART_SOFT_STOP_RESUME_REASON)
+                _soft_stopped = getattr(self, "_restart_soft_stop_sessions", None)
+                if _soft_stopped is not None:
+                    _soft_stopped.add(session_key)
+            except Exception as _e:
+                logger.debug(
+                    "mark_resume_pending for restart soft stop failed for %s: %s", session_key, _e,
+                    exc_info=True,
+                )
+
         # Successful turn: clear the consecutive-restart stuck-loop counter and resume_pending (set
         # by drain-timeout shutdown) so later messages don't get the restart-interruption note.
         if session_key and _should_clear_resume_pending_after_turn(agent_result):
@@ -191,6 +210,16 @@ class GatewayTurnPersistenceMixin:
             if automatic_notices_allowed(source):
                 response = _normalize_empty_agent_response(agent_result, response, history_len=len(history))
             response = _sanitize_gateway_final_response(source.platform, response)
+            # A MODE=text turn never goes out in the voice format (DONE/FAILED/NOT CONFIRMED
+            # first line, bare --- divider). Rewritten once, before delivery; the persisted row
+            # keeps the model's text as written. The mode is THIS turn's, from its own committed
+            # surface, never the session's remembered one.
+            from gateway.response_filters import _log_turn_mode_rewrite, enforce_turn_mode_reply
+            from gateway.session_surface import surface_turn_mode
+            _rewritten = enforce_turn_mode_reply(response, surface_turn_mode().mode)
+            if _rewritten != response:
+                _log_turn_mode_rewrite("gateway final delivery", response, _rewritten)
+                response = _rewritten
 
         # The agent thread already updated the contextvar; propagate to SessionEntry + _save() only
         # if the binding still points at the session this run was launched against.

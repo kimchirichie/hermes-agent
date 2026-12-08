@@ -33,6 +33,12 @@ def now_ns() -> int:
     return time.perf_counter_ns()
 
 
+def _frame_turn_mode(frame: dict[str, Any]):
+    """The frame's own committed mode (``mode_v1``), never the session's remembered values."""
+    from gateway.session_surface import turn_mode_from_committed
+    return turn_mode_from_committed(frame.get("mode_v1"))
+
+
 class _HostTransport:
     def __init__(self, emit: Callable[[dict[str, Any]], None]) -> None:
         self._emit = emit
@@ -279,7 +285,8 @@ class ComputeHost:
                 request_id, sid, session, text, display_kind=frame.get("display_kind") or None,
                 goal_reply=reply,
                 display_metadata=(frame.get("display_metadata")
-                                  if isinstance(frame.get("display_metadata"), dict) else None))
+                                  if isinstance(frame.get("display_metadata"), dict) else None),
+                mode=_frame_turn_mode(frame))
             run_thread = session.get("_run_thread")
             if run_thread is not None and hasattr(run_thread, "join"):
                 while run_thread.is_alive():

@@ -233,8 +233,20 @@ def _notif_refusal_backoff(session: dict) -> None:
 
 def _notif_submit(rid: str, sid: str, session: dict, text: str, what: str, **kwargs) -> bool:
     """Only the execution gate can acknowledge a claimed notification turn. Every caller claimed ``running`` just
-    before, so the token read here is its own; nothing else can claim while ``running`` stays True."""
+    before, so the token read here is its own; nothing else can claim while ``running`` stays True.
+
+    A background completion is the one turn the user did not speak, so its mode comes from the session's
+    CONNECTION, not from any submit field: while a live voice session is open on this session the notice is
+    MODE=voice (a spoken headline plus a silent detail card — read aloud is the only delivery the person can
+    hear), and every other time it stays ``None``, i.e. MODE=text by construction.
+    """
     claim = session.get("_notif_turn_claim")
+    if "mode" not in kwargs:
+        from gateway.active_voice import notification_turn_mode
+        # Only while the mic is open: an idle session's notice passes no mode at all, exactly as
+        # before, so nothing downstream sees a new keyword for a turn that is plain text.
+        if (voice_mode := notification_turn_mode(sid, session.get("session_key") or "")) is not None:
+            kwargs["mode"] = voice_mode
     try:
         accepted = _run_prompt_submit(rid, sid, session, text, **kwargs)
         if accepted:
@@ -1035,18 +1047,15 @@ def bind_voice_live_turn(session: dict, voice_context: Any, display_metadata: di
     return {**(display_metadata or {}), VOICE_TRANSCRIPT_METADATA_KEY: session["voice_live_context"].strip()}
 
 
-def _hud_surface_note(session: dict, voice_context: Any = ...) -> str:
-    """The per-surface note for this turn ("" for the plain app window): HUD -> the read-the-window-below
-    prior; voice-live -> the spoken-delegation contract with the recent transcript. A running turn passes
-    the transcript bound to ITS envelope (None: no live-voice delegation, whatever the session saw last);
-    without it (``...``) the session's last submit is read."""
+def _hud_surface_note(mode, agent=None) -> str:
+    """The per-turn surface note for this turn ("" for a plain text turn): HUD -> the
+    read-the-window-below prior; voice-live -> the spoken-delegation contract with the recent
+    transcript. Built from THIS turn's mode, never the session's memory. The MODE header itself
+    is stamped once by the compose seam (``agent.turn_context._turn_mode_header``), so it is not
+    repeated here."""
     from gateway.session_surface import surface_note
-    surface, agent = session.get("client_surface"), session.get("agent")
-    if voice_context is ...:
-        voice_context = session.get("voice_live_context") if surface == "voice-live" else None
-    surface = "voice-live" if voice_context is not None else ("" if surface == "voice-live" else surface)
     direct = getattr(agent, "valid_tool_names", None) or set()
-    if surface == "hud":
+    if mode.surface == "hud":
         from session_rules.tool_call_entries import TOOL_CALL_NAME
         if TOOL_CALL_NAME in direct:
             # Tool search defers the desktop tools by default: they stay callable through the
@@ -1054,7 +1063,7 @@ def _hud_surface_note(session: dict, voice_context: Any = ...) -> str:
             from agent.prompt_builder import hud_surface_note
             from agent.tool_executor import _tool_search_scoped_names
             return hud_surface_note(direct, _tool_search_scoped_names(agent))
-    committed = {"surface": surface, "voice_context": voice_context}
+    committed = {"surface": mode.surface, "voice_context": mode.voice_context}
     return surface_note(committed, direct)
 
 

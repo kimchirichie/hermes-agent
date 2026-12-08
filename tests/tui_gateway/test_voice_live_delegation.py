@@ -75,7 +75,9 @@ class TestSessionCreation:
         assert captured["url"] == "https://api.example/v1/live/sessions"
         assert captured["auth"] == "Bearer sk-test"
         session = captured["body"]["session"]
-        assert session["delegation"] == {"type": "client"}
+        assert session["delegation"] == {
+            "type": "client", "acknowledgement_delay_ms": voice_live.ACKNOWLEDGEMENT_DELAY_MS}
+        assert 0 <= voice_live.ACKNOWLEDGEMENT_DELAY_MS <= 800, "GPT-Live rejects acknowledgement_delay_ms above 800 with a 400"
         assert session["audio"]["output"]["voice"] == "willow"
         assert session["instructions"].endswith("Speak Spanish.")
         assert session["input"][0]["role"] == "user"
@@ -92,6 +94,25 @@ class TestSessionCreation:
         assert voice_live.gpt_live_status({})["available"] is False
 
 
+class TestProgressWordsAreEarned:
+    """Doctrine 48: the voice may not claim progress on its own. Only the app's labelled event counts."""
+
+    FORBIDDEN_CLAIMS = ("on it", "working", "still on it", "checking", "loading", "waiting",
+                        "one moment", "just a moment", "let me check", "i'll take a look",
+                        "hang on", "taking a bit longer")
+
+    def test_base_prompt_forbids_every_soft_progress_claim_and_names_the_only_signal(self):
+        text = voice_live.LIVE_PERSONA.lower()
+        for phrase in self.FORBIDDEN_CLAIMS:
+            assert phrase in text, f"the base prompt must name {phrase!r} as a forbidden claim"
+        assert "[progress]" in text
+        assert "say only \"got it.\"" in text
+        assert "say briefly that you are checking" not in text, "the old instruction told the voice to claim progress"
+
+    def test_base_prompt_stays_short_for_the_live_models_small_window(self):
+        assert len(voice_live.LIVE_PERSONA) < 2600
+
+
 class TestVoiceLiveTurnNote:
     @pytest.fixture
     def busy_session(self):
@@ -100,27 +121,46 @@ class TestVoiceLiveTurnNote:
         yield session
         server._sessions.pop("sid", None)
 
-    def test_live_surface_recorded_and_noted_with_spoken_context(self, busy_session):
-        """The persisted row is the user's words; the transcript window reaches the model only."""
-        server._methods["prompt.submit"](
-            "r1", {"session_id": "sid", "text": "what's the weather", "queued": True, "surface": "voice-live",
-                   "voice_context": "Voice assistant: Hi\nUser: what's the weather"})
+    def _submit(self, rid, **params):
+        return server._methods["prompt.submit"](
+            rid, {"session_id": "sid", "text": "what's the weather", "queued": True, **params})
 
-        assert busy_session["client_surface"] == "voice-live"
-        note = server._hud_surface_note(busy_session)
+    def _queued_mode(self, session):
+        """This submit's own committed mode, from the envelope it queued (never a session field)."""
+        from gateway.session_surface import turn_mode_from_committed
+        return turn_mode_from_committed(session.get("queued_prompt", {}).get("mode_v1"))
+
+    def test_live_surface_is_recorded_on_the_turn_and_noted_with_spoken_context(self, busy_session):
+        """The persisted row is the user's words; the transcript window reaches the model only."""
+        self._submit("r1", surface="voice-live",
+                     voice_context="Voice assistant: Hi\nUser: what's the weather")
+
+        mode = self._queued_mode(busy_session)
+        assert mode.mode == "voice"
+        assert "client_surface" not in busy_session and "voice_live_context" not in busy_session
+        note = server._hud_surface_note(mode, busy_session["agent"])
         assert note.startswith(VOICE_LIVE_TURN_NOTE)
         assert "User: what's the weather" in note
 
+    def test_turn_note_carries_the_reply_contract_for_every_profile(self):
+        """One contract text for all profiles: the directives, the delimiter, the read-only rule."""
+        note = voice_live.voice_live_turn_note("User: check journey 12")
+        for needle in ("DONE:", "FAILED:", "NOT CONFIRMED:", "---", "read: change nothing"):
+            assert needle in note
+        assert note.startswith(voice_live.VOICE_LIVE_TURN_NOTE)
+
     def test_voice_context_ignored_off_the_live_surface(self, busy_session):
-        server._methods["prompt.submit"](
-            "r1", {"session_id": "sid", "text": "x", "queued": True, "voice_context": "User: smuggled"})
+        self._submit("r1", voice_context="User: smuggled")
 
-        assert busy_session["voice_live_context"] == ""
-        assert server._hud_surface_note(busy_session) == ""
+        mode = self._queued_mode(busy_session)
+        assert mode.mode == "text" and mode.voice_context == ""
+        assert server._hud_surface_note(mode, busy_session["agent"]) == ""
 
-    def test_plain_window_submit_clears_the_live_surface(self, busy_session):
-        server._methods["prompt.submit"]("r1", {"session_id": "sid", "text": "x", "queued": True, "surface": "voice-live"})
-        server._methods["prompt.submit"]("r2", {"session_id": "sid", "text": "y", "queued": True})
+    def test_plain_window_submit_after_a_live_one_is_text(self, busy_session):
+        self._submit("r1", surface="voice-live")
+        busy_session.pop("queued_prompt", None)
+        self._submit("r2")
 
-        assert busy_session["client_surface"] == ""
-        assert server._hud_surface_note(busy_session) == ""
+        mode = self._queued_mode(busy_session)
+        assert mode.mode == "text"
+        assert server._hud_surface_note(mode, busy_session["agent"]) == ""

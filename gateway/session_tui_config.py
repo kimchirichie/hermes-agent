@@ -207,7 +207,7 @@ async def config_set(connection, ref, params):
         if _word(value):  # a write, not the bare read: every open chat of the profile repaints now
             _publish_approval_mode(connection, result['value'])
         return result
-    if key in _DISPLAY_TOGGLE_KEYS or key == 'voice.voice_chat_mode':
+    if key in _DISPLAY_TOGGLE_KEYS or key in ('voice.voice_chat_mode', 'voice.gpt_live.engine', 'voice.chained_preset'):
         return {'key': key, **await asyncio.to_thread(_write_profile_config, connection,
                                                       lambda cfg: _set_profile_leaf(cfg, key, value))}
     if key == 'daybreak':
@@ -339,6 +339,32 @@ def _set_personality(connection, value):
 
 def _set_profile_leaf(cfg, key, value):
     section, leaf = key.split('.', 1)
+    if key == 'voice.gpt_live.engine':
+        new = str(value or '').strip()
+        engines = ((cfg.get('voice') or {}).get('gpt_live') or {}).get('engines')
+        if not isinstance(engines, dict) or new not in engines:
+            raise AuthorityRefusal('invalid_params')
+        cfg['voice']['gpt_live']['engine'] = new
+        return {'value': new}, (key,)
+    if key == 'voice.chained_preset':
+        new = str(value or '').strip()
+        presets = (cfg.get('voice') or {}).get('chained_presets')
+        if not isinstance(presets, dict) or not isinstance(presets.get(new), dict):
+            raise AuthorityRefusal('invalid_params')
+        written = [key]
+        for side in ('tts', 'stt'):
+            spec = dict(presets[new].get(side) or {})
+            provider = str(spec.pop('provider', '') or '').strip()
+            if not provider:
+                continue
+            if not isinstance(cfg.get(side), dict):
+                cfg[side] = {}
+            cfg[side]['provider'] = provider
+            if spec:
+                cfg[side].setdefault(provider, {}).update(spec)
+            written.append(f'{side}.provider')
+        cfg['voice']['chained_preset'] = new
+        return {'value': new}, tuple(written)
     if key == 'voice.voice_chat_mode':
         new = normalize_voice_chat_mode(value)
         if new is None:
