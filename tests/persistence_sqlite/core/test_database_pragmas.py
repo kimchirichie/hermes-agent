@@ -169,6 +169,21 @@ class TestApplyDatabasePragmas:
             conn.close()
 
 
+class TestMmapDefaultAndOptOut:
+    def test_mmap_default_is_256_mib_and_zero_turns_it_off(self, tmp_path, monkeypatch):
+        import sqlite3
+        from sqlite_support import apply_database_pragmas
+
+        for cfg, want in (({}, 268435456), ({"database": {"mmap_size": 0}}, 0), ({"database": {"mmap_size": 1048576}}, 1048576)):
+            monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda cfg=cfg: cfg)
+            conn = sqlite3.connect(str(tmp_path / "m.db"))
+            try:
+                apply_database_pragmas(conn, db_label="test.db")
+                assert conn.execute("PRAGMA mmap_size").fetchone()[0] == want
+            finally:
+                conn.close()
+
+
 class TestPerformancePragmasEndToEnd:
     """E2E guard for PR #71755: config-gated cache_size / mmap_size /
     temp_store must reach EVERY connection type (writer, read-only
@@ -254,10 +269,10 @@ class TestPerformancePragmasEndToEnd:
             ro.close()
 
     def test_defaults_unchanged_without_config(self, tmp_path, monkeypatch):
-        """No database: keys in config.yaml → SQLite defaults untouched."""
+        """No database: keys in config.yaml → SQLite defaults, except mmap_size (256 MiB by default)."""
         from persistence.sqlite._holder import StoreHolder
 
-        defaults = self._sqlite_defaults(tmp_path)
+        defaults = {**self._sqlite_defaults(tmp_path), "mmap_size": 268435456}
         home = self._fresh_home(tmp_path, monkeypatch, config_text=None)
         db_path = home / "state.db"
         db = StoreHolder(db_path=db_path)
