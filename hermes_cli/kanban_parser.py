@@ -256,6 +256,13 @@ _SPECS = [
                   "--provider <name>). Cleared together with the model."),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
     _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
+    _cmd("boot-recovery", [
+        _arg("--board", dest="boot_board", default="all", metavar="SLUG", help="Board slug, or 'all' (default)"),
+        _arg("--dry-run", action="store_true", help="Print what would change; write nothing"),
+        _arg("--lookback-hours", type=float, default=6.0, help="How far back a restart casualty can be (default 6)"),
+        _arg("--no-card", action="store_true", help="Do not file the priority-1 card when something did not recover"),
+        _json_flag(help="Emit the full result as JSON"),
+    ], help="After a gateway restart: resume interrupted cards, report sessions and cron casualties"),
     _cmd("reassign", [
         _TASK_ID,
         _arg("profile", help="New profile name (or 'none' to unassign)"),
@@ -269,6 +276,17 @@ _SPECS = [
         _arg("--task", help="Only show diagnostics for one task id"),
         _json_flag(help="Emit JSON (structured) instead of the default human table"),
     ], aliases=["diag"], help="List active diagnostics on the current board"),
+    _cmd("claim-check", [
+        _arg("task_id", nargs="?", help="Task whose title/body/branch name the subject to check"),
+        _arg("--repo", help="owner/repo to ask GitHub (default: a github.com URL on the card)"),
+        _arg("--branch", help="Branch to check (default: taken from the card)"),
+        _arg("--file", action="append", dest="files", default=[],
+             help="File path to check; repeatable (default: taken from the card)"),
+        _arg("--role", choices=["build", "review", "ship"],
+             help="Lane to compare against (default: from the task, else 'build')"),
+        _arg("--no-github", action="store_true", help="Consult the board only; never call gh"),
+        _json_flag(help="Emit JSON instead of a one-line verdict"),
+    ], help="Step 0 preflight: is this subject already in flight on another card or an open PR?"),
     _cmd("link", [_arg("parent_id"), _arg("child_id")], help="Add a parent->child dependency"),
     _cmd("unlink", [_arg("parent_id"), _arg("child_id")], help="Remove a parent->child dependency"),
     _cmd("claim", [
@@ -316,8 +334,8 @@ _SPECS = [
         _bulk_ids("block"),
         _arg("--kind", choices=sorted(kc.VALID_BLOCK_KINDS),
              help="Typed block reason. 'dependency' waits in todo (auto-promoted when "
-                  "parents finish, no human); 'needs_input'/'capability' go to "
-                  "blocked for a human; 'transient' marks a maybe-flaky failure. "
+                  "parents finish, no human); 'needs_input'/'decision'/'capability' go to "
+                  "blocked for a human ('decision' = waiting on Rick's choice: also assign the card to rick); 'transient' marks a maybe-flaky failure. "
                   "Repeated same-kind re-blocks after unblock route the task to "
                   "triage to break unblock loops. Omit for a generic block."),
     ], help="Mark one or more tasks blocked"),
@@ -418,6 +436,25 @@ _SPECS = [
          help="Print the worker log for a task (from <kanban-root>/kanban/logs/)"),
     _cmd("runs", [_TASK_ID, _json_flag(), *_run_state_args("filter runs by task_runs column")],
          help="Show attempt history for a task (one row per run: profile, outcome, elapsed, summary)"),
+    _cmd("model-usage", [
+        _arg("--days", type=int, default=7,
+             help="Window for the local-share report in days (default 7)"),
+        _arg("--task", dest="task_id", metavar="TASK_ID",
+             help="Attribute one card's runs instead of reporting the fleet"),
+        _arg("--board", dest="boards", action="append", metavar="SLUG",
+             help="Restrict to one board (repeatable; default: every live board)"),
+        _arg("--reconcile", action="store_true",
+             help="Write each run's served model/class onto its task_runs row (idempotent; "
+                  "skips runs already attributed)"),
+        _arg("--audit", action="store_true",
+             help="List cards pinned away from their lane's default model, flagging pins "
+                  "with no time-sensitivity reason in the card"),
+        _arg("--lanes", metavar="A,B",
+             help="Comma-separated assignees for --audit (default: the worker lanes — "
+                  "reviewer lanes are pinned on purpose)"),
+        _json_flag(),
+    ], help="Which model actually served each run: per-card attribution, weekly local share, "
+            "and the model-override audit"),
     _cmd("heartbeat", [
         _TASK_ID,
         _arg("--note", help="Optional short note attached to the heartbeat event"),

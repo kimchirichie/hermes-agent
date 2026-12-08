@@ -17,7 +17,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional, TYPE_CHECKING
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, TYPE_CHECKING
 
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
@@ -1715,10 +1715,15 @@ def resolve_dispatch_caps(max_spawn: Optional[int] = None) -> dict:
     cfg = _kanban_config()  # explicit max_spawn (--max / ?max=) replaces kanban.max_spawn only
     if max_spawn is None and type(raw_spawn := cfg.get("max_spawn")) is int:
         max_spawn = raw_spawn  # 0 pauses spawning, as the gateway reads it; a bool is a typo, not a cap
+    from hermes_cli.kanban_fleet_caps import fleet_caps
+    from hermes_cli.kanban_router_seed import group_seeds
+    fleet_per_profile, group_caps = fleet_caps()
     return {"max_spawn": max_spawn,
             "max_in_progress": resolve_max_in_progress(_positive_int(cfg.get("max_in_progress"), 0) or None),
-            "max_in_progress_per_profile": _positive_int(cfg.get("max_in_progress_per_profile"), 0) or None,
-            "default_assignee": a.strip() or None if isinstance(a := cfg.get("default_assignee"), str) else None}
+            "max_in_progress_per_profile": fleet_per_profile,
+            "default_assignee": a.strip() or None if isinstance(a := cfg.get("default_assignee"), str) else None,
+            "group_caps": group_caps,
+            "group_seed": group_seeds(group_caps)}
 
 
 def count_running_tasks(conn: sqlite3.Connection) -> int:
@@ -1746,6 +1751,57 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
     Boards are matched by resolved DB path, so ``HERMES_KANBAN_DB`` (pins every
     board to one file) yields 0. Fails open per board.
     """
+    return sum(_for_other_boards(board, count_running_tasks))
+
+
+def running_by_assignee(conn: sqlite3.Connection) -> dict[str, int]:
+    """``running`` task count per assignee on one board."""
+    return {
+        row["assignee"]: int(row["n"])
+        for row in conn.execute(
+            "SELECT assignee, COUNT(*) AS n FROM tasks "
+            "WHERE status = 'running' AND assignee IS NOT NULL "
+            "GROUP BY assignee"
+        )
+    }
+
+
+def running_by_assignee_other_boards(board: Optional[str] = None) -> dict[str, int]:
+    """Per-assignee ``running`` counts across every board EXCEPT ``board``.
+
+    A profile's cap protects what the profile shares host-wide (one model
+    endpoint, one API quota), so its workers on other boards count too.
+    """
+    totals: dict[str, int] = {}
+    for counts in _for_other_boards(board, running_by_assignee):
+        for name, n in counts.items():
+            totals[name] = totals.get(name, 0) + n
+    return totals
+
+
+def running_by_assignee_model(conn: sqlite3.Connection) -> dict[tuple[str, Optional[str]], int]:
+    """``running`` task count per ``(assignee, model_override)`` on one board."""
+    return {
+        (row["assignee"], row["model_override"] or None): int(row["n"])
+        for row in conn.execute(
+            "SELECT assignee, model_override, COUNT(*) AS n FROM tasks "
+            "WHERE status = 'running' AND assignee IS NOT NULL "
+            "GROUP BY assignee, model_override"
+        )
+    }
+
+
+def running_by_assignee_model_other_boards(board: Optional[str] = None) -> dict[tuple[str, Optional[str]], int]:
+    """:func:`running_by_assignee_model` summed across every board EXCEPT ``board``."""
+    totals: dict[tuple[str, Optional[str]], int] = {}
+    for counts in _for_other_boards(board, running_by_assignee_model):
+        for key, n in counts.items():
+            totals[key] = totals.get(key, 0) + n
+    return totals
+
+
+def _for_other_boards(board: Optional[str], fn: Callable[[sqlite3.Connection], Any]) -> list[Any]:
+    """``fn(conn)`` for every board DB except ``board``'s; fails open per board."""
     try:
         current_path = str(_kb.kanban_db_path(board=board).expanduser().resolve())
     except Exception:
@@ -1753,8 +1809,8 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
     try:
         boards = _kb.list_boards(include_archived=False)
     except Exception:
-        return 0
-    total = 0
+        return []
+    results: list[Any] = []
     for meta in boards:
         slug = meta.get("slug") or _kb.DEFAULT_BOARD
         try:
@@ -1766,13 +1822,147 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
                 continue
             other = _kbc.connect(board=slug)
             try:
-                total += count_running_tasks(other)
+                results.append(fn(other))
             finally:
                 with contextlib.suppress(Exception):
                     other.close()
         except Exception:
             continue
-    return total
+    return results
+
+
+def resolve_per_profile_cap(value: Any) -> Optional[Callable[[str], Optional[int]]]:
+    """``kanban.max_in_progress_per_profile`` as ``assignee -> cap`` (None = uncapped).
+
+    A positive int caps every profile alike. A mapping caps per profile
+    (``{fast-coder: 8, default: 2}``): profiles share one host but not one
+    budget, since a local-model lane has a hard slot count while a cloud lane
+    only has a quota. ``default`` covers unlisted profiles; without it they
+    are uncapped. Invalid entries are dropped. Returns None when nothing caps.
+    """
+    if isinstance(value, Mapping):
+        caps = {str(k): v for k, v in ((k, _positive_int(v, 0)) for k, v in value.items()) if v > 0}
+        if not caps:
+            return None
+        fallback = caps.pop("default", None)
+        return lambda name: caps.get(name, fallback)
+    cap = _positive_int(value, 0) if not isinstance(value, bool) else 0
+    if cap <= 0:
+        return None
+    return lambda name: cap
+
+
+# A card at or above this priority ignores the router part of a group's count (still bound by the
+# running-card cap), so a revision or SHIP card is not held behind chat load.
+URGENT_PRIORITY = 8
+
+
+class GroupCap(NamedTuple):
+    name: str
+    model: Optional[str]
+    profiles: frozenset
+    max: int
+    lanes: Optional[Mapping] = None
+    router_url: Optional[str] = None
+    cooldown: Optional[Mapping] = None
+    key_env: Optional[str] = None
+    member_models: frozenset = frozenset()
+    lane_keys: frozenset = frozenset()
+
+
+_RETIRED_WARNED: set = set()
+
+
+def _warn_retired_once(name: str, spec: Mapping) -> None:
+    if "per_pair" in spec and name not in _RETIRED_WARNED:
+        _RETIRED_WARNED.add(name)
+        _kb._log.warning("kanban group %r: per_pair is retired and ignored; use lanes (max is ignored on a lane group)", name)
+
+
+def normalize_group_caps(raw: Any) -> list[GroupCap]:
+    """Parse ``kanban.group_caps`` into :class:`GroupCap` entries.
+
+    ``{name: {"model": "<model>", "max": N}}``: a card belongs to the group when its effective
+    model (its ``model_override``, else its assignee profile's default model) equals ``model``.
+    ``profiles: [...]`` is the deprecated fallback when no ``model`` is set. Invalid entries are
+    dropped; a group whose ``max`` is below 1 or that names no model and no profile is ignored
+    rather than blocking every spawn.
+
+    ``lanes: {<full model name>: {limit, until, then, absorbs, health}}`` (needs ``model``) makes
+    the group a lane group: each lane has its own limit, there is no group ``max`` and a lane
+    absent from the map is 0. See :mod:`hermes_cli.kanban_lanes`. ``per_pair`` is retired.
+    """
+    out: list[GroupCap] = []
+    if not isinstance(raw, Mapping):
+        return out
+    for name, spec in raw.items():
+        if not isinstance(spec, Mapping):
+            continue
+        model = spec.get("model")
+        model = model.strip() if isinstance(model, str) and model.strip() else None
+        seed = spec.get("router_seed")
+        url = seed.get("url") if isinstance(seed, Mapping) and isinstance(seed.get("url"), str) else None
+        lanes = spec.get("lanes")
+        if lanes is not None:
+            _warn_retired_once(name, spec)
+            if not model or not isinstance(lanes, Mapping):
+                _kb._log.error("kanban group %r: lanes needs a model and a mapping; group ignored", name)
+                continue
+            keys = frozenset(str(k).strip() for k in lanes)
+            members = {model}
+            for key, lane_spec in lanes.items():
+                if isinstance(lane_spec, Mapping):
+                    members.update(a for a in (lane_spec.get("absorbs") or []) if isinstance(a, str))
+                    if isinstance(lane_spec.get("health"), Mapping):
+                        members.add(str(key).strip())
+            out.append(GroupCap(str(name), model, frozenset(), 0, lanes, url, spec.get("cooldown"),
+                                spec.get("key_env") if isinstance(spec.get("key_env"), str) else None,
+                                frozenset(members), keys))
+            continue
+        _warn_retired_once(name, spec)
+        profiles = spec.get("profiles")
+        if isinstance(profiles, str):
+            profiles = [p.strip() for p in profiles.split(",")]
+        try:
+            cap = int(spec.get("max"))
+        except (TypeError, ValueError):
+            continue
+        members_p = frozenset(p for p in (profiles or []) if isinstance(p, str) and p)
+        if cap >= 1 and (model or members_p):
+            out.append(GroupCap(str(name), model, members_p, cap, None, url))
+    return out
+
+
+def _profile_default_model(profile: str) -> Optional[str]:
+    """The profile's configured default model, ``None`` when unreadable."""
+    try:
+        from hermes_cli.config import read_user_config_raw
+        from hermes_cli.profiles import get_profile_dir
+
+        model = read_user_config_raw(get_profile_dir(profile) / "config.yaml").get("model")
+    except Exception:
+        return None
+    if isinstance(model, Mapping):
+        model = model.get("default") or model.get("model")
+    return model.strip() if isinstance(model, str) and model.strip() else None
+
+
+def _in_group(group: GroupCap, assignee: str, model_override: Optional[str], defaults: dict) -> bool:
+    if group.model is None:
+        return assignee in group.profiles
+    if group.lanes is not None:
+        # A lane-key stamp alone does not make a card a member: a non-group card pinned to the
+        # cloud lane's model is not governed (or cleared) here. Spark lanes (health signal) and
+        # absorbed aliases are group-only models, so a stamp on them is membership enough.
+        if model_override and model_override in group.member_models:
+            return True
+        if model_override and model_override not in group.lane_keys:
+            return False
+    elif model_override:
+        return model_override == group.model
+    if assignee not in defaults:
+        defaults[assignee] = _profile_default_model(assignee)
+    return defaults[assignee] == group.model
 
 
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
@@ -1806,7 +1996,9 @@ def dispatch_once(
     stale_timeout_seconds: int = 0,
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
-    max_in_progress_per_profile: Optional[int] = None,
+    max_in_progress_per_profile: Any = None,
+    group_caps: Optional[Mapping[str, Any]] = None,
+    group_seed: Optional[Mapping[str, int]] = None,
     reconcile_orphans: bool = True,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
@@ -1830,6 +2022,8 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            group_caps=group_caps,
+            group_seed=group_seed,
             reconcile_orphans=reconcile_orphans,
         )
 
@@ -1859,6 +2053,75 @@ def _note_busy(result: DispatchResult, task_id: str, busy: bool) -> bool:
     return busy
 
 
+_LANE_LOG: dict = {}
+
+
+def _build_lane_routing(conn, group: GroupCap, combined: dict, model_defaults: dict, board: Optional[str],
+                        dry_run: bool):
+    """This tick's lanes for ``group``: evaluate each lane (spec, validator, health, cooldown),
+    count the cards on it, and clear the stamp of unclaimed member cards on a zero lane. A lane
+    that cannot be trusted right now is ``held``: it admits nothing, clears nothing and opens no
+    spill. Running cards are never touched."""
+    from hermes_cli import kanban_lanes as kl
+    from hermes_cli import kanban_lane_routing as klr
+    from hermes_cli.kanban_router_seed import read_pair_state
+
+    now_dt = kl.now_utc()
+    now_ts = now_dt.timestamp()
+    pairs = read_pair_state(group.router_url) if any(
+        isinstance(v, Mapping) and isinstance(v.get("health"), Mapping) for v in group.lanes.values()) else {}
+    cfg = kl.parse_cooldown(group.cooldown)
+    with kl.state_txn() as state:
+        gstate = state.setdefault("groups", {}).setdefault(kl.group_key(group.name), {})
+        lanes = kl.parse_lanes(group.name, group.lanes, gstate, now_ts)
+        plain = [m for m, lane in lanes.items() if lane.pair is None and not lane.held]
+        cooling: dict = {}
+        if plain:
+            since = now_ts - (cfg["window_minutes"] + cfg["minutes"]) * 60
+            rows = kl.lane_failure_rows(conn, plain, since)
+            for rows_conn in _for_other_boards(board, lambda c: kl.lane_failure_rows(c, plain, since)):
+                rows += rows_conn
+            for m in plain:
+                cooling[m] = kl.update_cooldown(gstate, m, [r[1:] for r in rows if r[0] == m], cfg, now_ts)
+        held_ages = {m: kl.held_age(gstate, m, now_ts) for m, lane in lanes.items() if lane.held}
+    refused = klr.router_lacks_models(group.router_url, group.key_env or klr.DEFAULT_KEY_ENV, list(lanes))
+    routing = klr.LaneRouting.build(group.name, group.model, lanes, now_dt, pairs=pairs, cooling=cooling,
+                                    refused=refused, held_ages=held_ages)
+    profile_cache: dict = {}
+    routing.lacks = lambda assignee, model: klr.profile_lacks_model(assignee, model, cache=profile_cache)
+    # Every lane the router knows this tick (a lane that left the config stays as a zero lane)
+    # is a lane key; spark lanes (health signal) and absorbed aliases are group-only models.
+    group = group._replace(
+        lane_keys=frozenset(routing.views),
+        member_models=frozenset({group.model, *routing._absorbed, *(m for m, v in routing.views.items() if v.lane.pair)}))
+    for (who, model), n in combined.items():
+        if _in_group(group, who, model, model_defaults):
+            for _ in range(n):
+                routing.count(model)
+    if not dry_run:
+        for model in routing.zero_lanes():
+            rows = conn.execute(
+                "SELECT id, assignee FROM tasks WHERE model_override = ? AND status IN ('ready','review') "
+                "AND claim_lock IS NULL", (model,)).fetchall()
+            cleared = 0
+            for row in rows:
+                if row["assignee"] and _in_group(group, row["assignee"], model, model_defaults):
+                    cleared += _kb.set_lane_stamp_if_open(
+                        conn, row["id"], None, None, expect=model, reason=f"lane_zero:{routing.views[model].reason}")
+            if cleared:
+                _kb._log.info("kanban lanes: %s at limit 0 (%s): cleared the stamp on %d unclaimed card(s) so they re-pick",
+                              model, routing.views[model].reason, cleared)
+    lines = routing.report_lines(now_dt)
+    key = (group.name,)
+    text = "\n".join(lines)
+    last = _LANE_LOG.get(key)
+    if last is None or last[0] != text or time.monotonic() - last[1] > 300:
+        _LANE_LOG[key] = (text, time.monotonic())
+        for line in lines:
+            _kb._log.info("kanban lanes [%s]: %s", group.name, line)
+    return routing, group
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -1871,9 +2134,14 @@ def _dispatch_lane_task(
     board: Optional[str],
     failure_limit: int,
     spawn_fn,
-    per_profile_cap: Optional[int],
+    per_profile_cap: Optional[Callable[[str], Optional[int]]],
     per_profile_running: dict[str, int],
     preview_dirs: set[str],
+    groups: Optional[list] = None,
+    group_running: Optional[dict] = None,
+    group_cards_running: Optional[dict] = None,
+    group_seed: Optional[dict] = None,
+    lane_routing: Optional[dict] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -1903,10 +2171,39 @@ def _dispatch_lane_task(
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
-    if per_profile_cap is not None:
+    if _at_profile_cap(assignee, per_profile_cap, per_profile_running):
         current = per_profile_running.get(assignee, 0)
-        if current >= per_profile_cap:
-            result.skipped_per_profile_capped.append((task_id, assignee, current))
+        result.skipped_per_profile_capped.append((task_id, assignee, current))
+        return False
+    model_defaults: dict = {}
+    for group in (groups or ()):
+        if not _in_group(group, assignee, row["model_override"], model_defaults):
+            continue
+        if group.lanes is not None:
+            continue
+        gname, gcap = group.name, group.max
+        used = (group_running or {}).get(gname, 0)
+        if (group_cards_running or {}).get(gname) is not None and _row_priority(row) >= URGENT_PRIORITY:
+            used = group_cards_running[gname]
+        if used >= gcap:
+            result.skipped_per_profile_capped.append((task_id, assignee, used))
+            return False
+    stamp: Optional[tuple] = None
+    for group in (groups or ()):
+        routing = (lane_routing or {}).get(group.name)
+        if routing is None or not _in_group(group, assignee, row["model_override"], model_defaults):
+            continue
+        stamped = row["model_override"]
+        if stamped and stamped not in routing.views:
+            continue  # a human pin on the combined alias or another model is left alone
+        if stamped:
+            ok = routing.admits_stamped(assignee, stamped, routing.lacks)
+        else:
+            alias = routing.pick(assignee, routing.lacks)
+            ok = alias is not None
+            stamp = (group, routing, alias)
+        if not ok:
+            result.skipped_per_profile_capped.append((task_id, assignee, routing.views[stamped].cards if stamped else 0))
             return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane, board=board)
     if guard_reason is not None:
@@ -1923,18 +2220,38 @@ def _dispatch_lane_task(
                 _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
 
-    def _count_spawn(name: str) -> None:
+    def _count_spawn(name: str, model_override: Optional[str]) -> None:
         # Later rows in this tick respect the per-profile cap; subsequent
         # ticks re-query from the DB.
         if per_profile_cap is not None and name:
             per_profile_running[name] = per_profile_running.get(name, 0) + 1
+        for group in (groups or ()):
+            gname = group.name
+            if group_running is not None and _in_group(group, name, model_override, model_defaults):
+                group_running[gname] = group_running.get(gname, 0) + 1
+                if group_cards_running is not None and gname in group_cards_running:
+                    group_cards_running[gname] += 1
+                if group_seed is not None and gname in group_seed:
+                    group_seed[gname] += 1
+                routing = (lane_routing or {}).get(gname)
+                if routing is not None:
+                    routing.count(model_override)
 
+    effective_override = row["model_override"]
+    if stamp is not None:
+        effective_override = stamp[2]
     if dry_run:
         if _note_busy(result, task_id, _kbw.preview_busy(conn, task_id, preview_dirs)):
             return False
         result.spawned.append((task_id, assignee, ""))
-        _count_spawn(assignee)
+        _count_spawn(assignee, effective_override)
         return True
+    if stamp is not None:
+        # Stamped before the claim, so the worker run resolves the pair alias; a lost claim
+        # leaves a stamp that only pins the card to a pair, which is what stickiness wants.
+        if not _kb.set_lane_stamp_if_open(conn, task_id, stamp[2], stamp[1].views[stamp[2]].lane.provider,
+                                          expect=None, reason="lane_pick"):
+            return False  # lost to a claim or a human edit: never fall through to an unstamped run
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
     claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
     if claimed is None:
@@ -1947,9 +2264,16 @@ def _dispatch_lane_task(
         else:
             workspace = _kbw.resolve_workspace(claimed, board=board)
     except Exception as exc:
+        # A workspace that cannot exist (no path, not a git repo, relative path) is a fault of the
+        # card's own configuration: one attempt, then park it typed, instead of spending the whole
+        # retry budget on an input that cannot change.
+        deterministic = bool(_DETERMINISTIC_FAILURE_RE.search(str(exc)))
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
-            outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+            outcome="spawn_failed",
+            failure_limit=DETERMINISTIC_FAILURE_LIMIT if deterministic else failure_limit,
+            release_claim=True, end_run=True,
+            block_kind="capability" if deterministic else None,
         ):
             result.auto_blocked.append(claimed.id)
         return False
@@ -1973,7 +2297,7 @@ def _dispatch_lane_task(
         # Fires AFTER the PID (when reported) is durably persisted. Best-effort.
         _kb._fire_worker_spawned_hook(conn, claimed, str(workspace), pid, board=board)
         result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
-        _count_spawn(claimed.assignee)
+        _count_spawn(claimed.assignee, claimed.model_override)
         return True
     except Exception as exc:
         from hermes_cli.kanban_worker_preflight import ProfileConfigUnavailable
@@ -1984,10 +2308,17 @@ def _dispatch_lane_task(
         infrastructure = isinstance(exc, (RestartSafeScopeUnavailable, ProfileConfigUnavailable))
         if infrastructure:
             _kb._log.warning("kanban dispatcher: spawn of %s deferred, host cannot place the worker: %s", claimed.id, exc)
+        # A spawn the host refuses for a reason the card's own configuration names (a worktree that
+        # is not a git repo, a profile that is not on disk) fails identically every time: one
+        # attempt, then a typed park.
+        deterministic = not infrastructure and bool(_DETERMINISTIC_FAILURE_RE.search(str(exc)))
         if _record_task_failure(
             conn, claimed.id, str(exc),
-            outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+            outcome="spawn_failed",
+            failure_limit=DETERMINISTIC_FAILURE_LIMIT if deterministic else failure_limit,
+            release_claim=True, end_run=True,
             infrastructure=infrastructure,
+            block_kind="capability" if deterministic else None,
         ):
             result.auto_blocked.append(claimed.id)
         return False
@@ -2079,13 +2410,41 @@ def _tick_spawn_budget(
     return True, spawn_budget
 
 
+def _row_priority(row: sqlite3.Row) -> int:
+    return int(row["priority"] or 0) if "priority" in row.keys() else 0
+
+
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, priority, model_override FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
+
+
+def _review_lane_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Review-lane rows the dispatcher may claim: unclaimed ``review`` cards whose
+    handoff names a reviewer.
+
+    A handoff with no reviewer is a HUMAN review gate
+    (:func:`hermes_cli.kanban_db.review_awaits_human`): the card is still assigned to
+    its implementer, so claiming it would ask that profile to review its own work —
+    and a review lane forces ``sdlc-review`` onto the spawn, so a profile without that
+    skill dies before its first turn and spends the card's retry budget on a handoff
+    that had already delivered. Skipping the row here keeps the card parked in
+    ``review`` where the person it was handed to can act on it.
+    """
+    return [row for row in _lane_rows(conn, "review") if not _kb.review_awaits_human(conn, row["id"])]
+
+
+def _at_profile_cap(
+    assignee: str,
+    per_profile_cap: Optional[Callable[[str], Optional[int]]],
+    running: dict[str, int],
+) -> bool:
+    cap = per_profile_cap(assignee) if per_profile_cap is not None else None
+    return cap is not None and running.get(assignee, 0) >= cap
 
 
 def _spawnable_reviews(
@@ -2093,7 +2452,7 @@ def _spawnable_reviews(
     review_rows: list[sqlite3.Row],
     *,
     board: Optional[str] = None,
-    per_profile_cap: Optional[int] = None,
+    per_profile_cap: Optional[Callable[[str], Optional[int]]] = None,
     per_profile_running: Optional[dict[str, int]] = None,
 ) -> Iterable[sqlite3.Row]:
     """The review rows this tick could start, by the review lane's own gates as of each step.
@@ -2110,7 +2469,7 @@ def _spawnable_reviews(
             continue
         if profile_exists is not None and not profile_exists(assignee):
             continue
-        if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
+        if _at_profile_cap(assignee, per_profile_cap, running):
             continue
         if (check_respawn_guard(conn, row["id"], lane="review", board=board) is None
                 and _kbw.workspace_holder(conn, row["id"]) is None):
@@ -2147,7 +2506,9 @@ def _dispatch_once_locked(
     stale_timeout_seconds: int = 0,
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
-    max_in_progress_per_profile: Optional[int] = None,
+    max_in_progress_per_profile: Any = None,
+    group_caps: Optional[Mapping[str, Any]] = None,
+    group_seed: Optional[Mapping[str, int]] = None,
     reconcile_orphans: bool = True,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
@@ -2160,6 +2521,26 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    groups = normalize_group_caps(group_caps)
+    group_running: dict[str, int] = {}
+    group_cards_running: dict[str, int] = {}
+    lane_routing: dict[str, Any] = {}
+    if groups:
+        combined = running_by_assignee_model(conn)
+        for key, n in running_by_assignee_model_other_boards(board).items():
+            combined[key] = combined.get(key, 0) + n
+        model_defaults: dict = {}
+        for group in list(groups):
+            if group.lanes is not None:
+                routing, member_group = _build_lane_routing(conn, group, combined, model_defaults, board, dry_run)
+                groups[groups.index(group)] = member_group
+                lane_routing[group.name] = routing
+                group_cards_running[group.name] = group_running[group.name] = 0
+                continue
+            group_cards_running[group.name] = sum(
+                n for (who, model), n in combined.items() if _in_group(group, who, model, model_defaults)
+            )
+            group_running[group.name] = max(group_cards_running[group.name], int((group_seed or {}).get(group.name, 0)))
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
@@ -2169,31 +2550,27 @@ def _dispatch_once_locked(
     ready_rows = _lane_rows(conn, "ready")
     # Review rows are enumerated up front so the budget split can see whether
     # review work exists at all.
-    review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
+    review_rows = _review_lane_rows(conn) if review_dispatch_enabled() else []
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which
     # review rows the lane loop would refuse this tick.
-    per_profile_cap = max_in_progress_per_profile if (
-        # Per-profile concurrency cap (#21582): when set, track how many workers each assignee already has
-        # in flight, and refuse to spawn when this would push that assignee past the cap. Prevents fan-out
-        # workloads from melting a single profile's local model / API quota / browser pool while leaving
-        # other profiles idle.
-        isinstance(max_in_progress_per_profile, int)
-        and max_in_progress_per_profile > 0
-    ) else None
+    # Per-profile concurrency cap (#21582): refuse to spawn when that would push an assignee past
+    # its cap, so a fan-out cannot melt one profile's local model / API quota / browser pool.
+    # Counted host-wide (all boards) for the same reason max_in_progress is.
+    per_profile_cap = resolve_per_profile_cap(max_in_progress_per_profile)
     per_profile_running: dict[str, int] = {}
     if per_profile_cap is not None:
-        for prow in conn.execute(
-            "SELECT assignee, COUNT(*) AS n FROM tasks "
-            "WHERE status = 'running' AND assignee IS NOT NULL "
-            "GROUP BY assignee"
-        ):
-            per_profile_running[prow["assignee"]] = int(prow["n"])
+        per_profile_running = running_by_assignee(conn)
+        for name, n in running_by_assignee_other_boards(board).items():
+            per_profile_running[name] = per_profile_running.get(name, 0) + n
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
-        per_profile_cap=per_profile_cap, per_profile_running=per_profile_running, preview_dirs=set(),
+        per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        preview_dirs=set(),
+        groups=groups, group_running=group_running, group_cards_running=group_cards_running,
+        group_seed=group_seed, lane_routing=lane_routing,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0

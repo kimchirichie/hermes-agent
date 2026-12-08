@@ -160,3 +160,35 @@ def test_a_managed_null_override_does_not_block_a_later_pause(tmp_path, monkeypa
     _write(cfg_path, "kanban:\n  max_in_progress: 3\n  max_spawn: 0\n")
     dispatcher.refresh_caps(load_config)
     assert settings.max_spawn == 0
+
+
+def test_a_per_profile_cap_map_is_a_valid_live_cap_and_a_bad_entry_keeps_the_old_caps(tmp_path, monkeypatch):
+    cfg_path = _home(tmp_path, monkeypatch, "kanban:\n  max_in_progress: 3\n")
+    settings = kwd._resolve_dispatcher_settings(load_config().get("kanban", {}), kb)
+    dispatcher = kwd._KanbanDispatcher(MagicMock(), settings)
+
+    _write(cfg_path, "kanban:\n  max_in_progress: 3\n  max_in_progress_per_profile:\n    oap-research: 1\n")
+    dispatcher.refresh_caps(load_config)
+    assert settings.max_in_progress_per_profile == {"oap-research": 1}
+
+    _write(cfg_path, "kanban:\n  max_in_progress: 3\n  max_in_progress_per_profile:\n    oap-research: zero\n")
+    dispatcher.refresh_caps(load_config)
+    assert settings.max_in_progress_per_profile == {"oap-research": 1}
+
+
+def test_group_caps_lanes_are_re_read_without_a_restart(tmp_path, monkeypatch):
+    base = "kanban:\n  group_caps:\n    spark:\n      model: m\n      router_seed: {url: http://x, model: m}\n      lanes:\n        m-ab: {limit: 3}\n"
+    cfg_path = _home(tmp_path, monkeypatch, base)
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: cfg_path.parent)
+    settings = kwd._resolve_dispatcher_settings(load_config().get("kanban", {}), kb)
+    dispatcher = kwd._KanbanDispatcher(MagicMock(), settings)
+    assert settings.group_caps["spark"]["lanes"] == {"m-ab": {"limit": 3}}
+
+    _write(cfg_path, base + "        m-cd: {limit: 3, until: '2026-12-06T18:00:00-08:00', then: 0}\n")
+    dispatcher.refresh_caps(load_config)
+    lanes = settings.group_caps["spark"]["lanes"]
+    assert lanes["m-cd"]["then"] == 0 and lanes["m-ab"] == {"limit": 3}
+
+    _write(cfg_path, "")
+    dispatcher.refresh_caps(load_config)
+    assert "m-cd" in settings.group_caps["spark"]["lanes"]
