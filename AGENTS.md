@@ -5,6 +5,8 @@ Read each area's auto-loaded `AGENTS.md` before editing. `scripts/check`: 12k ch
 
 **Never give up on the right solution.**
 
+**Branch policy (Rick's invariant):** Exactly two branches exist locally and on `fork` - `main` (upstream mirror) and `main-rick` (active branch) - nothing else, ever. Always work in place on `main-rick` with zero git worktrees, never leave feature/`wt/`/backup branches locally or on `fork`, never push to `origin` (NousResearch), push to `fork`, diff against `main-rick`, and always keep `main-rick` rebased onto the latest upstream stable release tag.
+
 ## Design and review rules
 
 One core serves CLI, TUI, Desktop, the Webapp (Desktop in a browser), ACP and messaging. One
@@ -48,7 +50,7 @@ passes or argument aliases for malformed model tool calls; dropping enabled tool
 model routing in core (an installed plugin's job); user-facing `max_tokens` settings; plugins that
 edit core or patch it at runtime; third-party products in core (list a repo in `plugin-catalog/`).
 
-**Before you call it a bug,** verify the claim AND the intent (`git log -p -S "<symbol>"`): the
+**Before you call it a bug,** verify the claim and the intent (`git log -p -S "<symbol>"`): the
 isolation is often the design (profiles are islands on purpose), an absence can be load-bearing,
 and a fix that cannot point to the line where the bug manifests has an unverified premise.
 
@@ -102,7 +104,7 @@ per variant and a name → variant table (`terminal_backends/`, its table still 
 
 - **Find code by topic:** `search_files` for `def name` in `<stem>/` and `<stem>_*.py`, not the facade.
 - **Imports go at module top:** topic modules import one another, never the facade; a cycle means
-  a shared name belongs in a lower module. Patch where the name is looked up.
+  a shared name belongs in a lower module.
 - **Size and complexity are ratcheted per unit:** new functions CC ≤ 20, ≤ 300 lines, nesting ≤ 6;
   files ≤ 2,000 lines; units already over may only go down (move code into `<stem>/`).
 - **Shape:** code imports on 3.11 (no PEP 695 syntax); import has no side effect but tool registration
