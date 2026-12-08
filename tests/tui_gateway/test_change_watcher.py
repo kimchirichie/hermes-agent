@@ -714,3 +714,17 @@ def test_a_plugin_page_replaced_by_an_update_broadcasts_plugins_changed(watcher_
     server._broadcast_watched_changes(now=180.0)
 
     assert _event_payloads(events, "plugins.changed") == [{}]
+
+
+def test_tick_defaults_to_five_seconds_and_reads_env_then_config(monkeypatch):
+    monkeypatch.delenv("HERMES_CHANGE_WATCH_TICK_S", raising=False)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", dict)
+    assert server._change_watch_tick_s() == 5.0
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {"desktop": {"change_watch_tick_s": 2}})
+    assert server._change_watch_tick_s() == 2.0
+    monkeypatch.setenv("HERMES_CHANGE_WATCH_TICK_S", "1.5")
+    assert server._change_watch_tick_s() == 1.5
+    monkeypatch.setenv("HERMES_CHANGE_WATCH_TICK_S", "0")
+    assert server._change_watch_tick_s() == 0.25
+    monkeypatch.setenv("HERMES_CHANGE_WATCH_TICK_S", "nope")
+    assert server._change_watch_tick_s() == 5.0

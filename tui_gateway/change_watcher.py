@@ -1112,6 +1112,23 @@ def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_f
         _broadcast_global_event(event, payload)
 
 
+# Seconds between watcher passes. The per-event intervals above are floors on top of it. 5 s means a session,
+# group or cron change another process made reaches an open Desktop/TUI window up to ~5 s later than before.
+_CHANGE_WATCH_TICK_DEFAULT_S = 5.0
+
+def _change_watch_tick_s() -> float:
+    """``HERMES_CHANGE_WATCH_TICK_S`` env, else ``desktop.change_watch_tick_s`` in config.yaml, else 5 s (min 0.25)."""
+    raw = os.environ.get("HERMES_CHANGE_WATCH_TICK_S")
+    if raw is None:
+        with contextlib.suppress(Exception):  # health: allow BLE001 -- a bad config must not stop the watcher
+            from hermes_cli.config import cfg_get, load_config_readonly
+            raw = cfg_get(load_config_readonly(), "desktop", "change_watch_tick_s", default=None)
+    try:
+        return max(0.25, float(raw)) if raw is not None else _CHANGE_WATCH_TICK_DEFAULT_S
+    except (TypeError, ValueError):
+        return _CHANGE_WATCH_TICK_DEFAULT_S
+
+
 def _broadcast_watched_changes(now: float | None = None, *, attended: bool = True) -> None:
     """One pass: recompute due signatures, broadcast events whose signature moved.
     First sighting seeds silently so a gateway boot never fires a refresh storm. *now* pins the
@@ -1183,7 +1200,7 @@ def _ensure_skin_watcher() -> None:
 
     def _loop() -> None:
         while True:
-            time.sleep(0.5)
+            time.sleep(_change_watch_tick_s())
             _watch_pass()
     threading.Thread(target=_loop, name="hermes-change-watcher", daemon=True).start()
 
