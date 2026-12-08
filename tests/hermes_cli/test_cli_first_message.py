@@ -42,5 +42,5 @@ def test_first_cli_message_in_a_fresh_home_reaches_the_model_unchanged(tmp_path)
     assert proc.returncode == 0, proc.stderr[-3000:]
     assert requests, f"the model was never called; stderr tail: {proc.stderr[-2000:]}"
     users = [m["content"] for m in requests[0]["messages"] if m.get("role") == "user"]
-    assert users == [PROMPT]
+    assert users == ["[MODE=text]\n\n" + PROMPT]
     assert not is_seen(load_user_config_effective(home / "config.yaml"), PROFILE_BUILD_FLAG)
