@@ -763,11 +763,19 @@ def _apply_synchronous_pragma(conn: sqlite3.Connection, raw_value: Any, *, db_la
         conn.execute(f"PRAGMA synchronous={level}")
 
 
+# mmap is file-backed and shared between the connections of one file, so it adds no private heap; it turns the
+# per-page pread of a 1-3 GB state.db into plain memory reads. ``cache_size`` stays SQLite's: it is private heap per
+# connection (~150 live connections across the profiles), so raising it is a ``database.cache_size`` choice.
+# ``database.mmap_size: 0`` turns the default off. Safe with WAL; the one hazard is a file truncated under a live
+# mapping, which the weekly vacuum avoids by waiting for every holder of the file to exit before it swaps.
+_PRAGMA_DEFAULTS = {"mmap_size": 268435456}
+
+
 def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.db") -> None:
     """Apply optional performance and WAL-sizing PRAGMAs from ``config.yaml``.
 
     Journal mode is NOT handled here (owned by :func:`apply_wal_with_fallback`). ``database:`` keys: ``cache_size``
-    (negative = KiB, positive = pages), ``mmap_size`` (bytes, 0 = off), ``temp_store`` (0-3), ``wal_autocheckpoint``
+    (negative = KiB, positive = pages), ``mmap_size`` (bytes, 0 = off; default 256 MiB), ``temp_store`` (0-3), ``wal_autocheckpoint``
     (pages), ``journal_size_limit`` (bytes), ``synchronous`` (unset leaves the compile-time default, which differs
     between bundled/distro/Homebrew builds). Best-effort: failures are ignored so DB init never breaks on a
     malformed section. Applied to ALL connection types: writer, read_only, WAL readers."""
@@ -777,7 +785,7 @@ def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.d
     except Exception:
         return
     for pragma_name in ("cache_size", "mmap_size", "temp_store", "wal_autocheckpoint", "journal_size_limit"):
-        if (raw_value := cfg_get(cfg, "database", pragma_name, default=None)) is None:
+        if (raw_value := cfg_get(cfg, "database", pragma_name, default=_PRAGMA_DEFAULTS.get(pragma_name))) is None:
             continue
         try:
             value = int(str(raw_value).strip())
