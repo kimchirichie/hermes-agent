@@ -25,9 +25,10 @@ from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
-    KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
-    KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA,
-    KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
+    KANBAN_CLAIM_CHECK_SCHEMA, KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA,
+    KANBAN_LINK_SCHEMA, KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA,
+    KANBAN_PARK_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA,
+    KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,7 @@ def _check_kanban_orchestrator_mode() -> bool:
 # (heartbeat / attach / attach_url) do not terminate a run and are not gated.
 _RUN_LIFECYCLE_TOOLS = frozenset({
     "kanban_complete", "kanban_block", "kanban_schedule",
-    "kanban_request_review", "kanban_request_changes",
+    "kanban_request_review", "kanban_request_changes", "kanban_park",
 })
 
 class _Reject(Exception):
@@ -353,6 +354,25 @@ def _ok(**fields: Any) -> str:
     return json.dumps({"ok": True, **fields})
 
 
+def _latest_acceptance_receipt(conn, tid: str) -> Optional[dict]:
+    """Newest ``pr_acceptance`` receipt on the card, or None. Its ``cause`` separates a
+    checker outage (``checker``) from unverified work (``work``)."""
+    try:
+        row = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' "
+            "ORDER BY created_at DESC, id DESC LIMIT 1", (tid,),
+        ).fetchone()
+    except Exception:
+        return None
+    if row is None or not row[0]:
+        return None
+    try:
+        receipt = json.loads(row[0])
+    except (TypeError, ValueError):
+        return None
+    return receipt if isinstance(receipt, dict) else None
+
+
 def _ok_landed(kb, conn, tid: str, default_status: str, **extra: Any) -> str:
     """Success payload reporting where the task actually landed (routing may
     not leave it in the requested status)."""
@@ -464,7 +484,7 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
 
 # --- Goal-mode judge gate ---
 
-_GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input"})
+_GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input", "decision"})
 
 
 def _goal_judge_available() -> bool:
@@ -687,6 +707,32 @@ def inject_new_comments_from_env(agent: Any) -> bool:
         return False
 
 
+# Cue: a worker learns a graceful restart is pending from the gateway's own published
+# ``restart_requested`` (gateway_state.json). Steered in once, so the worker commits, writes a
+# handoff and calls ``kanban_park`` instead of starting work the restart would cut off.
+_cue_sent = False
+_PARK_CUE = (
+    "The gateway is restarting and will not wait for you. Wrap up now: commit your files, then "
+    "call kanban_park with a handoff (what is done, what you were doing, the exact next step). "
+    "The card returns to ready without costing a retry and a fresh worker resumes from your handoff."
+)
+
+
+def inject_restart_cue_from_env(agent: Any) -> bool:
+    """Steer the park cue into ``agent`` once when the gateway has a restart pending; never raises."""
+    global _cue_sent
+    if (_cue_sent or agent is None or not hasattr(agent, "steer")
+            or not os.environ.get("HERMES_KANBAN_TASK") or not _is_dispatcher_owned_worker()):
+        return False
+    try:
+        from gateway.status import read_host_gateway_status
+        if (read_host_gateway_status() or {}).get("restart_requested"):
+            _cue_sent = bool(agent.steer(_PARK_CUE))
+    except Exception:
+        logger.debug("restart-cue: bridge failed", exc_info=True)
+    return _cue_sent
+
+
 # --- Handlers ---
 
 @_kanban_handler("kanban_show")
@@ -829,8 +875,21 @@ def _handle_complete(args: dict, **kw) -> str:
                 raise _Reject(
                     f"could not complete {tid}: unsatisfied parent dependencies: "
                     f"{detail}; complete the parents first (done or archived)")
-            _check(False, (task.last_failure_error if task else None) or
-                   f"could not complete {tid} (unknown id, stale run, or already terminal)")
+            failure = (task.last_failure_error if task else None) or \
+                f"could not complete {tid} (unknown id, stale run, or already terminal)"
+            # A checker-side outage is not a verdict on the work: say so plainly, so the
+            # model neither retries blindly nor blocks the card as if the work failed
+            # (t_0a204f22). The receipt's ``cause`` is the authority.
+            receipt = _latest_acceptance_receipt(conn, tid)
+            if receipt is not None and receipt.get("cause") == "checker":
+                raise _Reject(
+                    f"kanban_complete not accepted: the PR-acceptance CHECKER could not read "
+                    f"GitHub ({receipt.get('classification')}: {receipt.get('detail', '')}). "
+                    f"This is a gate outage, not a judgement on your work — nothing about the "
+                    f"card is wrong and the retry budget was not spent. Your task is still "
+                    f"in-flight. Retry kanban_complete once the checker can read the PR "
+                    f"({receipt.get('recovery', '')}).")
+            _check(False, failure)
         run = kb.latest_run(conn, tid)
         # Artifact staging is atomic with the completion write, so a worker that
         # read `kanban_attachments` before completing saw an empty list and has
@@ -881,6 +940,25 @@ def _handle_block(args: dict, **kw) -> str:
                 "instead of parking in todo where the dispatcher would respawn it."
             )
         return _ok_landed(kb, conn, tid, "blocked", **extra)
+
+
+@_kanban_handler("kanban_park")
+def _handle_park(args: dict, **kw) -> str:
+    """Hand the running card back to its retry lane with a handoff comment, no retry spent."""
+    tid = _worker_guard("kanban_park", args)
+    handoff = _redact(_require_text(args, "handoff", "handoff is required — say what is done and the next step"))
+    with _board(args.get("board")) as (kb, conn):
+        task = kb.get_task(conn, tid)
+        _check(task is not None and task.status == "running", f"could not park {tid}: not running")
+        from hermes_cli.kanban_shutdown_park import park_run
+        done = park_run(
+            conn, tid, claim_lock=task.claim_lock, pid=task.worker_pid, run_id=task.current_run_id,
+            reason="worker pause for gateway restart", expected_run_id=_worker_run_id(tid),
+            error_text="worker wrapped up for a gateway restart and parked the card; retry budget untouched",
+        )
+        _check(done is not None, f"could not park {tid}: the run is no longer yours")
+        kb.add_comment(conn, tid, author=_persisted_identity(), body=f"[handoff] {handoff}")
+        return _ok_landed(kb, conn, tid, done["retry_status"])
 
 
 @_kanban_handler("kanban_schedule")
@@ -1194,8 +1272,29 @@ def _handle_create(args: dict, **kw) -> str:
         landed = _fields(kb.get_task(conn, new_tid), _CREATED_FIELDS)
         wait = [e for e in kb.list_events(conn, new_tid) if e.kind == "dependency_wait"]
         gate = {"gated": True, "gated_by": wait[-1].payload["parent"]} if wait else {"gated": False}
+        claim_hits = [e for e in kb.list_events(conn, new_tid) if e.kind == "claim_conflict"]
+        if claim_hits:
+            gate["claim_conflict"] = claim_hits[-1].payload
         return _ok(task_id=new_tid, **landed, **gate,
                    subscribed=_maybe_auto_subscribe(conn, new_tid))
+
+
+@_kanban_handler("kanban_claim_check")
+def _handle_claim_check(args: dict, **kw) -> str:
+    """Step 0: does another card, or an open PR, already hold this task's subject?"""
+    from hermes_cli.kanban_claims import claim_check as _claim_check
+
+    tid = _default_task_id(args.get("task_id"))
+    files = _coerce_str_list(args.get("files") or [], "files", "file paths")
+    check_github = _parse_bool_arg(args, "check_github") if "check_github" in args else True
+    with _board(args.get("board")) as (kb, conn):
+        if tid:
+            _existing_task(kb, conn, tid)
+        payload = _claim_check(
+            conn, task_id=tid, repo=(str(args.get("repo")).strip() or None) if args.get("repo") else None,
+            branch=(str(args.get("branch")).strip() or None) if args.get("branch") else None,
+            files=files, check_github=check_github)
+    return _ok(**payload)
 
 
 def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
@@ -1342,6 +1441,7 @@ _TOOLS = (
     ("kanban_complete", KANBAN_COMPLETE_SCHEMA, _handle_complete, "✔"),
     ("kanban_block", KANBAN_BLOCK_SCHEMA, _handle_block, "⏸"),
     ("kanban_schedule", KANBAN_SCHEDULE_SCHEMA, _handle_schedule, "⏰"),
+    ("kanban_park", KANBAN_PARK_SCHEMA, _handle_park, "🅿"),
     ("kanban_request_review", KANBAN_REQUEST_REVIEW_SCHEMA, _handle_request_review, "👀"),
     ("kanban_request_changes", KANBAN_REQUEST_CHANGES_SCHEMA, _handle_request_changes, "↩"),
     ("kanban_heartbeat", KANBAN_HEARTBEAT_SCHEMA, _handle_heartbeat, "💓"),
@@ -1350,6 +1450,7 @@ _TOOLS = (
     ("kanban_attach_url", KANBAN_ATTACH_URL_SCHEMA, _handle_attach_url, "📎"),
     ("kanban_attachments", KANBAN_ATTACHMENTS_SCHEMA, _handle_attachments, "📎"),
     ("kanban_create", KANBAN_CREATE_SCHEMA, _handle_create, "➕"),
+    ("kanban_claim_check", KANBAN_CLAIM_CHECK_SCHEMA, _handle_claim_check, "🔎"),
     ("kanban_unblock", KANBAN_UNBLOCK_SCHEMA, _handle_unblock, "▶"),
     ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"))
 
