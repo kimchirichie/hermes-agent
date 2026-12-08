@@ -824,20 +824,21 @@ def compose_multimodal_context_part(
 
 
 def compose_user_api_content(
-    content: Any, ext_prefetch_cache: str, plugin_user_context: str
+    content: Any, ext_prefetch_cache: str, plugin_user_context: str, *, header: str = ""
 ) -> Optional[str]:
     """Compose the API-bound content of the current turn's string user message.
 
     Single source for the ``api_content`` sidecar and the wire bytes so they never drift
     (what turn N sends is what turn N+1 replays). ``None`` when the content goes out as it is (nothing
-    injected, no imitated memory block) or is not a string (list content takes the text-part path)."""
+    injected, no imitated memory block, no header) or is not a string (list content takes the text-part path)."""
     if not isinstance(content, str):
         return None
     injection = compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)
     sent = relabel_imitated_memory_block(content)
-    if injection is None:
-        return None if sent == content else sent
-    return sent + "\n\n" + injection
+    body = sent + "\n\n" + injection if injection is not None else sent
+    if header:
+        return header + "\n\n" + body
+    return None if injection is None and sent == content else body
 
 
 def with_ephemeral_context(content: Any, ext_prefetch_cache: str, plugin_user_context: str) -> Any:

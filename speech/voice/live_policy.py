@@ -95,10 +95,11 @@ VOICE_LIVE_TURN_NOTE = (
     "transcript (it may contain mis-hearings, hesitations and later corrections; use the latest "
     "intent). Your reply will be spoken aloud: answer in plain conversational sentences, start with "
     "the answer itself, keep it short (a few sentences unless the user asked for detail), no "
-    "markdown, no lists, no code blocks, no URLs or file paths read out. Say each number once with "
-    "one unit system (\"about 8 degrees\", not both Celsius and Fahrenheit). Do the work with "
-    "your tools as usual (a question you can answer from what you know needs none); only the final "
-    "facts need to be spoken. Do not claim an action succeeded "
+    "markdown, no lists, no code blocks, no URLs or file paths read out. Never include raw task, "
+    "ticket, order, or UUID identifiers in spoken text, and round dollar amounts naturally without "
+    "cents. Say each number once with one unit system (\"about 8 degrees\", not both Celsius and "
+    "Fahrenheit). Do the work with your tools as usual (a question you can answer from what you "
+    "know needs none); only the final facts need to be spoken. Do not claim an action succeeded "
     "before it actually did.]"
 )
 

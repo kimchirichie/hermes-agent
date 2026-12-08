@@ -750,7 +750,7 @@ def _start_submit_turn_thread(rid, sid, session, run_thread) -> None:
 
 def _run_after_agent_ready(
     rid, sid, session, text, display_kind, display_metadata, hosted_terminal_callback, turn_author=None,
-    hosted_images=None,
+    hosted_images=None, mode=None,
 ):
     """Turn thread body: patient wait for a deferred build (a slow build must not eat the
     accepted in-flight message), then run."""
@@ -790,7 +790,8 @@ def _run_after_agent_ready(
         rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
         image_paths=hosted_images, terminal_callback=hosted_terminal_callback, turn_author=turn_author,
         user_prompt=True,
-        goal_reply=None if display_kind or turn_author or hosted_terminal_callback else text)
+        goal_reply=None if display_kind or turn_author or hosted_terminal_callback else text,
+        mode=mode)
 
 
 _TRUNCATION_PARAMS = (
@@ -990,9 +991,19 @@ def _(rid, params: dict) -> dict:
     session["voice_turn"] = params.get("voice_turn") is True
     from tui_gateway.session_notifications import from_hud  # bodies run on server.py's globals
     hud_turn = from_hud(session["client_surface"], params)
+    # This turn's mode, from THIS submit's own fields (never the session's remembered values): a
+    # live-voice delegation is MODE=voice with its newest transcript; anything else is MODE=text.
+    from gateway.session_surface import turn_mode
+    mode = turn_mode(params.get("surface"), params.get("voice_context"), params.get("voice_turn"))
     # Words said aloud to a voice chat that become this turn (agent/voice_turn_route.py).
     from agent.voice_turn_route import voice_aside_mode  # bodies run on server.py's globals
     session["voice_aside"] = voice_aside_mode(params.get("voice_aside"))
+    if mode.surface == "voice-live":
+        # Traffic is liveness: a live-voice turn keeps this session's voice lease warm (and opens one
+        # for a client that reconnected without a fresh session exchange), so a background completion
+        # landing during the conversation is still spoken instead of lapsing to text.
+        from gateway.active_voice import touch_session
+        touch_session(sid, session.get("session_key") or "")
     has_truncation = any(params.get(k) is not None for k in _TRUNCATION_PARAMS)
     if has_truncation and isinstance(text, str):
         # A rewind replays what the transcript shows: re-expand a skill invocation or
@@ -1036,8 +1047,8 @@ def _(rid, params: dict) -> dict:
             return _err(rid, 4009, "session busy")
         busy_response = _handle_busy_submit(
             rid, sid, session, text, busy_transport, queued=bool(params.get("queued")), turn_author=turn_author,
-            display_kind=display_kind, display_metadata=display_metadata, goal_resume=params.get("goal_resume"),
-            hud_turn=hud_turn)
+            display_kind=display_kind, display_metadata=display_metadata,
+            goal_resume=params.get("goal_resume"), turn_mode=mode, hud_turn=hud_turn)
         if busy_response is not None:
             return busy_response
     raw_rebind_ids = params.get("rebind_survivor_row_ids")
@@ -1071,7 +1082,8 @@ def _(rid, params: dict) -> dict:
         isolated_response = _submit_prompt_to_compute_host(
             rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
             image_paths=[*(claim.images or ()), *(claim.media or ())],  # what this claim took; inline keeps them on failure
-            **({"goal_reply": ""} if turn_author or internal_hosted_submit else {}))
+            **({"goal_reply": ""} if turn_author or internal_hosted_submit else {}),
+            mode=mode)
         if not isolated_response.get("error"):
             claim.take_attachments()  # carried by the frame, or dropped with the claim a Stop cancelled before it
             # The truncation already happened inline above (memory + DB).
@@ -1102,7 +1114,7 @@ def _(rid, params: dict) -> dict:
     run_thread = threading.Thread(
         target=lambda: _run_submit_turn_thread(
             rid, sid, session, text, display_kind, display_metadata, hosted_terminal_callback, turn_author,
-            hosted_images),
+            hosted_images, mode),
         daemon=True, name=f"prompt-submit-{sid}")
     _start_submit_turn_thread(rid, sid, session, run_thread)
     return _ok(rid, {"status": "streaming", **survivor_fields})

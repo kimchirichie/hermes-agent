@@ -144,6 +144,21 @@ def _agent_stale_thinking_on_wire(agent: Any) -> bool:
         return True
 
 
+def _turn_mode_header(agent: Any) -> str:
+    """This turn's app-set MODE stamp: the first line of the model input.
+
+    Set by the entry that started the turn (``gateway.session_surface.arm_surface_turn``, the
+    TUI turn thread). A turn nothing armed reads the executing admission's own committed
+    surface, and no admission at all is text, so a missing stamp fails to TEXT rather than to
+    whatever mode ran before it."""
+    header = getattr(agent, "_turn_mode_header", "") or ""
+    if isinstance(header, str) and header.startswith("[MODE="):
+        return header
+    try:
+        from gateway.session_surface import surface_turn_mode
+        return surface_turn_mode().header
+    except Exception:
+        return "[MODE=text]"
 def substitute_api_content(api_msg: dict[str, Any]) -> Optional[str]:
     """Pop the ``api_content`` sidecar and substitute it into ``content`` (keeps the
     prompt-cache prefix byte-stable). Returns the popped sidecar, or ``None``."""
@@ -1349,6 +1364,8 @@ def _stamp_api_content_sidecar(
     live_content = _turn_user_msg.get("content")
     from agent.session_persistence import _persist_lock, durable_user_row_content
     # Match the row the flush wrote (persist override = clean transcript), not the live bytes.
+    # No mode header here: the stamp is wire-only (``build_api_messages``), so the stored sidecar
+    # and its history replay never carry a mode and no earlier turn's format can ride forward.
     durable_content, _api_content = durable_user_row_content(
         agent, _turn_user_msg, live_content,
         compose_user_api_content(live_content or "", ext_prefetch_cache, plugin_user_context),
@@ -1439,6 +1456,8 @@ def _append_multimodal_context(
         _stamp_typed_ask_once(agent, turn_user_msg)
         memory_context.stamp_recall_origin(turn_user_msg, ext_prefetch_cache)
     # A stamp means injected context landed on the parts (here or as gateway notes): backfill either way.
+    # The MODE header is deliberately NOT inserted here: it is wire-only (build_api_messages), so a
+    # durable row never carries an earlier turn's mode into this one.
     appended = append_notes_to_multimodal_content(turn_user_msg.get("content"), _mm_ctx)
     if not appended and typed_ask_text(turn_user_msg) is None:
         return
@@ -1843,6 +1862,10 @@ def project_request_rows(
         # Inject ephemeral context (memory prefetch + pre_llm_call user hooks)
         # at API time only; `messages` is untouched beyond the api_content stamp.
         if msg is current_turn_message and msg.get("role") == "user":
+            # This turn's app-set MODE stamp is the FIRST line of the model input, on every turn.
+            # Wire-only (never the stored sidecar or the durable row), so history replay carries no
+            # mode and the LATEST message alone decides the reply format.
+            _mode_header = _turn_mode_header(agent)
             if isinstance(_api_content, str) and _api_content:
                 # Reuse the stamp (sidecar and wire cannot drift). Recall a string row's stamp lacks (dropped by a same-turn
                 # compaction/checkpoint) gets its own block; a list row's sidecar holds recall as a durable part, never extended.
@@ -1850,10 +1873,21 @@ def project_request_rows(
                     _api_content, _tail_recall = _ext
                     _restamp_turn_row(agent, msg, _api_content, _tail_recall)  # refused: wire only; the next turn re-judges
                 api_msg["content"] = wire_content(api_msg.get("content"), _api_content)
+                if isinstance(api_msg["content"], list):
+                    api_msg["content"] = [{"type": "text", "text": _mode_header}, *api_msg["content"]]
+                else:
+                    api_msg["content"] = _mode_header + "\n\n" + api_msg["content"]
+            elif isinstance(api_msg, dict) and isinstance(api_msg.get("content"), list):
+                # Multimodal: list content takes no string sidecar, so the MODE stamp goes
+                # on as a leading text part of THIS request only (never a durable row).
+                api_msg["content"] = [{"type": "text", "text": _mode_header}, *api_msg["content"]]
             else:
                 # Callers that bypass the prologue stamping, or a row whose whole recall was left out at
                 # turn start: compose live.
-                _composed = compose_user_api_content(api_msg.get("content", ""), turn_recall, plugin_user_context)
+                _composed = compose_user_api_content(
+                    api_msg.get("content", ""), turn_recall, plugin_user_context,
+                    header=_mode_header,
+                )
                 if _composed is not None and recall_state.left_out:
                     # Base would have stamped this recall at turn start, so it is sent even when the store
                     # refuses to record it (the next turn, replaying the committed bytes, re-judges).
