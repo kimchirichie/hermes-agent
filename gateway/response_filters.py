@@ -383,3 +383,63 @@ def is_partial_silence_marker(text: Any) -> bool:
         c and any(marker.startswith(c) for marker in LIVE_GATEWAY_SILENT_MARKERS)
         for c in _canonical_silence_candidates(text)
     )
+
+
+# The voice reply format (doctrine 48) opens with one status word and splits the spoken headline
+# from the detail card on a bare divider. It is allowed ONLY on a MODE=voice turn; a MODE=text
+# turn that comes back in it reads as a malfunction, so the app rewrites it once before delivery.
+VOICE_FORMAT_LEADS = ("DONE:", "FAILED:", "NOT CONFIRMED:")
+_BARE_DIVIDER_RE = re.compile(r"^\s*-{3,}\s*$", flags=re.MULTILINE)
+
+
+def is_voice_format_reply(text: Any) -> bool:
+    """True when ``text`` is shaped as a voice reply: a DONE/FAILED/NOT CONFIRMED first line, or a
+    bare ``---`` divider line anywhere. The check is shape only; it says nothing about content."""
+    if not isinstance(text, str):
+        return False
+    body = _strip_format_characters(text).lstrip()
+    if any(body.upper().startswith(lead) for lead in VOICE_FORMAT_LEADS):
+        return True
+    return _BARE_DIVIDER_RE.search(body) is not None
+
+
+def plain_text_reply(text: Any) -> Any:
+    """Rewrite a voice-shaped reply into plain text for a MODE=text turn.
+
+    The status word becomes a plain sentence opener (``Done.``), and the divider goes: the headline
+    and the detail card are joined as ordinary paragraphs. Ids, links and tables are untouched,
+    because a text turn allows them."""
+    if not isinstance(text, str):
+        return text
+    lines = _strip_format_characters(text).splitlines()
+    out: list[str] = []
+    for line in lines:
+        if _BARE_DIVIDER_RE.match(line):
+            continue
+        out.append(line)
+    body = "\n".join(out).strip()
+    for lead in VOICE_FORMAT_LEADS:
+        if body[:len(lead)].upper() == lead:
+            word = lead[:-1].capitalize()
+            body = f"{word}.{body[len(lead):]}".strip()
+            break
+    return body
+
+
+def enforce_turn_mode_reply(text: Any, mode: Any) -> Any:
+    """Deliver ``text`` in the format its turn's MODE allows: a MODE=text turn never goes out in
+    the voice format, and a MODE=voice turn is never rewritten here (its own contract owns it).
+    Returns the delivered text; the caller logs when the rewrite fired."""
+    if mode == "text" and is_voice_format_reply(text):
+        return plain_text_reply(text)
+    return text
+
+
+def _log_turn_mode_rewrite(where: str, original: Any, rewritten: Any) -> None:
+    """Record that a MODE=text turn came back in the voice format and was rewritten once.
+    Shape only: no reply text is logged."""
+    import logging
+    logging.getLogger(__name__).info(
+        "turn mode: rewrote a voice-shaped reply on a MODE=text turn at %s (%s -> %s chars)",
+        where, len(original) if isinstance(original, str) else 0,
+        len(rewritten) if isinstance(rewritten, str) else 0)
