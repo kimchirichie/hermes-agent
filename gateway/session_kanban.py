@@ -400,8 +400,10 @@ def _run_worker_turns(agent, frame, history):
     failure_reason, failure_resets_at = None, None
     provider = getattr(agent, 'provider', None)
     model = getattr(agent, 'model', None)
+    preflight = False
+    phase = {'turn_started': False}
     try:
-        result = _run_task_turns(agent, frame, history, context)
+        result = _run_task_turns(agent, frame, history, context, phase)
         code = turn_exit_code(result, kanban_worker=True)
         provider = getattr(agent, 'provider', None) or provider
         model = getattr(agent, 'model', None) or model
@@ -425,6 +427,8 @@ def _run_worker_turns(agent, frame, history):
         code = turn_exit_code(None, kanban_worker=True, **flags)
         if flags.get('credentials_rate_limited'):
             failure_reason, failure_resets_at = _credential_failure_meta(exc)
+        last_output = f'{type(exc).__name__}: {exc}'[:500]
+        preflight = not phase['turn_started']
         raise
     finally:
         cleared = False
@@ -435,7 +439,7 @@ def _run_worker_turns(agent, frame, history):
         _record_worker_result(
             context, code, last_output, steer,
             failure_reason=failure_reason, failure_resets_at=failure_resets_at,
-            failure_resets_at_cleared=cleared, provider=provider, model=model,
+            failure_resets_at_cleared=cleared, preflight=preflight, provider=provider, model=model,
         )
 
 
@@ -454,13 +458,13 @@ def record_start_failure(frame, exc):
     _record_worker_result(
         context, turn_exit_code(None, kanban_worker=True, **flags), '',
         failure_reason=failure_reason, failure_resets_at=failure_resets_at,
-        provider=policy.get('provider'), model=policy.get('model'),
+        preflight=True, provider=policy.get('provider'), model=policy.get('model'),
     )
 
 
 def _record_worker_result(
     context, code, last_output, pending_steer=None, *,
-    failure_reason=None, failure_resets_at=None, failure_resets_at_cleared=False,
+    preflight=False, failure_reason=None, failure_resets_at=None, failure_resets_at_cleared=False,
     provider=None, model=None,
 ):
     _TURNS_DONE.set()
@@ -490,6 +494,8 @@ def _record_worker_result(
         if _bound_worker_matches(conn, context):
             # Closing a run clears its claim/PID and replaces metadata; keep the
             # result in the immutable attempt event stream instead.
+            if preflight:
+                payload['preflight'] = True
             kb._append_event(conn, context['task_id'], 'worker_result', payload, run_id=context['run_id'])
 
 
@@ -592,12 +598,18 @@ def _run_card_turn(agent, context, prompt, history, **author):
     return result
 
 
-def _run_task_turns(agent, frame, history, context):
+def _run_task_turns(agent, frame, history, context, phase=None):
     from agent.skill_commands import build_preloaded_skills_prompt
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
     if missing and not loaded:
-        raise ValueError('kanban_skills_unavailable')
+        # Name them: this text is what the board quotes back as the attempt's last output, and a
+        # bare label cost an operator a grep through three profiles to find the request.
+        raise ValueError('kanban_skills_unavailable: ' + ', '.join(missing))
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
+    if phase is not None:
+        # Everything above is pre-flight: no model call, no tool call. From here the attempt
+        # has real work in it, so a death is a retryable mid-work failure, not a bad config.
+        phase['turn_started'] = True
     result = _run_card_turn(agent, context, prompt, history, turn_author=KANBAN_TURN_AUTHOR)
 
     def recover(nudge):

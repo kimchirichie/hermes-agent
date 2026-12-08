@@ -30,6 +30,26 @@ if TYPE_CHECKING:
 from hermes_cli.kanban_constants import DEFAULT_FAILURE_LIMIT
 
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes (shared with kanban_db_respawn_guard)
+# A run that dies before its first turn has no work in it to retry: skill resolution, prompt
+# assembly and agent construction run on the same card input every time, so the same exception
+# comes back. Two of those in a row park the card instead of spending the whole retry budget; a
+# DETERMINISTIC pre-flight fault (an unknown skill, a workspace that is not a git repo, a
+# workspace path that cannot exist) parks it after ONE, because no retry can change the input.
+# The seconds bound keeps a slow-but-legitimate attempt out of this class: it must have failed
+# fast AND before the model, never one of the two.
+PREFLIGHT_FAILURE_SECONDS = 10
+PREFLIGHT_FAILURE_LIMIT = 2
+DETERMINISTIC_FAILURE_LIMIT = 1
+
+# Pre-flight faults that are functions of the card's own configuration. Matched against the
+# attempt's error text (ours + the worker's last output) to pick the one-attempt limit.
+_DETERMINISTIC_FAILURE_RE = re.compile(
+    r"kanban_skills_unavailable|unknown skills?\b"
+    r"|is not inside a git repo|has non-absolute"
+    r"|but no workspace_path|unknown workspace_kind"
+    r"|no such (?:hermes )?profile|profile not found",
+    re.IGNORECASE,
+)
 
 # Keep a little wall-clock budget for the worker to observe a terminal timeout
 # and make a terminal board call (kanban_block/kanban_complete/kanban_request_review)
@@ -100,6 +120,9 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
     a failure — a long quota window must never trip the circuit breaker."""
+    interrupted: list[str] = field(default_factory=list)
+    """Task ids whose worker was killed by its owner's death (gateway restart, SIGKILL, OOM) and
+    released to its retry lane WITHOUT counting a failure — the run ended ``interrupted``."""
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
@@ -1006,17 +1029,34 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    interrupted: bool = False
+    """Killed by its owner's death (gateway restart / SIGKILL / OOM), not by its own work.
+
+    Booked ``interrupted``: the card returns to its retry lane and ``consecutive_failures`` is
+    untouched, so one gateway restart cannot burn a dozen retry budgets or trip the breaker.
+    """
+
+    preflight: bool = False
+    """The attempt recorded that it died BEFORE its first turn, within
+    ``PREFLIGHT_FAILURE_SECONDS`` — a bad card configuration, not a transient fault.
+
+    Set by the reclaim from the run's own ``worker_result``; see ``_preflight_attempt``.
+    """
 
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
+        # doesn't show a phantom crash for a quota wall; an owner-caused death is
+        # recorded as ``interrupted`` for the same reason (it is not the card's fault).
+        if self.interrupted:
+            return "interrupted"
         return "rate_limited" if self.rate_limited else "crashed"
 
 
 def _classify_dead_worker(
     pid: int, claimer: Optional[str], exit_code=None, *, task_id: Optional[str] = None,
     board: Optional[str] = None, conn: Optional[sqlite3.Connection] = None,
+    run_id: Optional[int] = None,
 ) -> _DeadWorker:
     """Map a dead worker's reaped exit status to its reclaim bookkeeping.
 
@@ -1027,13 +1067,41 @@ def _classify_dead_worker(
     """
     dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
     if task_id and not dead.rate_limited:
-        worker_output = _worker_final_output(task_id, board=board)
+        worker_output = _run_worker_output(task_id, run_id, conn=conn, board=board)
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
             dead.event_payload["worker_output"] = worker_output
     elif task_id and dead.rate_limited:
         _record_rate_limit_reset(conn, task_id, dead, board=board)
     return dead
+
+
+def _run_worker_output(
+    task_id: str, run_id: Optional[int], *, conn: Optional[sqlite3.Connection] = None,
+    board: Optional[str] = None,
+) -> str:
+    """One dead attempt's final words, quoted only when that attempt said them.
+
+    A managed worker records them on its own ``worker_result`` event, so an empty
+    value there means the attempt said nothing — never fall back to the shared log
+    then, or a prior attempt's text gets quoted against this one.
+    """
+    if run_id is None:
+        return _worker_final_output(task_id, board=board)
+    sql = ("SELECT payload FROM task_events WHERE run_id = ? AND task_id = ? "
+           "AND kind = 'worker_result' ORDER BY id DESC LIMIT 1")
+    try:
+        if conn is not None:
+            row = conn.execute(sql, (int(run_id), task_id)).fetchone()
+        else:
+            uri = Path(_kb.kanban_db_path(board=board)).resolve().as_uri() + '?mode=ro'
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as own:
+                row = own.execute(sql, (int(run_id), task_id)).fetchone()
+    except (sqlite3.Error, OSError):
+        row = None
+    if row is None:
+        return _worker_final_output(task_id, board=board)
+    return _kb._lossy_text(_kb._json_dict(row[0]).get("last_output") or "")
 
 
 def _classify_dead_worker_exit(
@@ -1113,6 +1181,9 @@ class _CrashSweep:
 
     crashed: list[str] = field(default_factory=list)
     rate_limited: list[str] = field(default_factory=list)
+    interrupted: list[str] = field(default_factory=list)
+    """Task ids whose run was killed by its owner's death (gateway restart/SIGKILL) and requeued
+    WITHOUT counting a failure — the run ended ``interrupted``, not ``crashed``."""
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
     crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
@@ -1121,12 +1192,52 @@ class _CrashSweep:
     exited_hook_payloads: list[dict] = field(default_factory=list)
 
 
+def _preflight_attempt(conn: sqlite3.Connection, row, pid: int, dead: _DeadWorker) -> None:
+    """Mark a death that happened BEFORE the attempt's first turn — and fast.
+
+    The worker records ``preflight`` on its own ``worker_result`` when the exception was raised in
+    skill resolution, prompt assembly or agent construction: no model call, no tool call, so the
+    card's own input reproduces the fault on every retry. Bounded by ``PREFLIGHT_FAILURE_SECONDS``
+    so a legitimately slow attempt (queued behind a busy owner, then crashed) keeps the ordinary
+    retry budget instead of being parked as a config error.
+
+    A rate-limited, protocol-violating or interrupted attempt is already booked on its own merits
+    and never reaches here. Best-effort: any unreadable field leaves the ordinary booking alone.
+    """
+    if dead.interrupted or dead.rate_limited or dead.protocol_violation:
+        return
+    from hermes_cli.kanban_owner_recovery import managed_run_preflight
+    try:
+        managed = managed_run_preflight(conn, row["id"], pid, row["claim_lock"])
+        if not managed and not (dead.code and _DETERMINISTIC_FAILURE_RE.search(dead.error_text)):
+            # A plain spawned worker leaves no preflight flag, but a fast non-zero exit whose own
+            # words name one of the card-config faults is the same deterministic case.
+            return
+        run_id = _kb._row_get(row, "current_run_id")
+        if run_id is None:
+            return
+        run = conn.execute("SELECT started_at FROM task_runs WHERE id = ?", (int(run_id),)).fetchone()
+        if run is None:
+            return
+        started = _kb._to_epoch(run[0])
+    except (sqlite3.Error, TypeError, ValueError):
+        return
+    if started is None:
+        return
+    elapsed = max(0.0, time.time() - started)
+    if elapsed > PREFLIGHT_FAILURE_SECONDS:
+        return
+    dead.preflight = True
+    dead.event_payload["preflight"] = True
+    dead.event_payload["elapsed_seconds"] = round(elapsed, 1)
+
+
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
     """Release every host-local ``running`` task whose worker PID is dead."""
     sweep = _CrashSweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
+            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee, current_run_id "
             "FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
@@ -1151,8 +1262,10 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
-            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board, conn=conn)
+            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board,
+                                         conn=conn, run_id=_kb._row_get(row, "current_run_id"))
             apply_attempt_note(conn, row["id"], pid, dead, board)
+            _preflight_attempt(conn, row, pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -1191,7 +1304,12 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                     "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
                     (dead.error_text[:500], row["id"]),
                 )
-            if dead.rate_limited:
+            if dead.interrupted:
+                # Killed by its owner's death, not by its own work: the run is already closed as
+                # ``interrupted`` above and the card is back in its retry lane. No
+                # ``_record_task_failure`` — the retry budget and the breaker stay untouched.
+                sweep.interrupted.append(row["id"])
+            elif dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
             else:
                 sweep.crashed.append(row["id"])
@@ -1265,14 +1383,31 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
             if is_systemic:
                 # Trips at 1, below any ``failure_limit``: hold it for an operator.
                 extra["sticky"] = True
+            limit = None
+            block_kind = None
+            if dead.preflight:
+                # Died before its first turn, fast. Nothing the worker did is being retried, so
+                # the budget it deserves is small: one attempt when the fault is a function of
+                # the card's own configuration, two when it is merely suspicious. The card parks
+                # typed ``capability`` so the board says "fix the card", not "blocked", and
+                # ``sticky`` because that limit is below every ``failure_limit``: without the
+                # marker ``recompute_ready`` would promote it straight back and respawn it.
+                deterministic = bool(_DETERMINISTIC_FAILURE_RE.search(error_text))
+                limit = DETERMINISTIC_FAILURE_LIMIT if deterministic else PREFLIGHT_FAILURE_LIMIT
+                block_kind = "capability"
+                extra["sticky"] = True
+                extra["preflight"] = True
+                extra["preflight_deterministic"] = deterministic
             tripped = _record_task_failure(
                 conn, tid,
                 error=error_text,
                 outcome="crashed",
-                failure_limit=1 if is_systemic else None,
-                release_claim=False, end_run=False,
+                failure_limit=1 if is_systemic else limit,
+                release_claim=False,
+                end_run=False,
                 event_payload_extra=extra,
                 infrastructure=bool(dead.event_payload.get("infrastructure")),
+                block_kind=block_kind,
             )
         if tripped:
             auto_blocked.append(tid)
@@ -1297,6 +1432,7 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     # requeues did NOT count a failure and are NOT crashes.
     detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
     detect_crashed_workers._last_rate_limited = sweep.rate_limited  # type: ignore[attr-defined]
+    detect_crashed_workers._last_interrupted = sweep.interrupted  # type: ignore[attr-defined]
     # Fired only now, after the reclaim txn AND breaker accounting have
     # committed, so subscribers always observe fully durable board state.
     if sweep.exited_hook_payloads and _kb._kanban_observer_consumed("on_kanban_worker_exited"):
@@ -1328,6 +1464,21 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     return sweep.crashed
 
 
+def _failure_line(error: str, limit: int = 160) -> str:
+    """One line naming WHY, for a notice a human reads.
+
+    The worker's own last output when it named one (``ValueError: kanban_skills_unavailable:
+    skills=[omni-pipeline-ops]``), else our head sentence. Quoted repr is unwrapped and the text
+    is cut to one line: a blocked notice that says only "blocked" costs a grep through three
+    profiles to find the request.
+    """
+    head, sep, output = error.partition(WORKER_OUTPUT_SEP)
+    text = output.strip() if sep and output.strip() else head
+    text = text.strip().strip("'\"").strip()
+    first = text.splitlines()[0].strip() if text else ""
+    return first[:limit]
+
+
 def _record_task_failure(
     conn: sqlite3.Connection,
     task_id: str,
@@ -1340,6 +1491,7 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
+    block_kind: Optional[str] = None,
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
     non-success path funnels through here so ``consecutive_failures`` stays
@@ -1411,23 +1563,30 @@ def _record_task_failure(
             return False
 
         # Spawn path (release_claim) is still running and also clears claim
-        # state; the timeout/crash path already did.
+        # state; the timeout/crash path already did. A trip that a human must act on
+        # (``block_kind='capability'``: bad card config, nothing a retry can change) is typed
+        # here so the board says what it needs instead of an untyped "blocked".
         conn.execute(
             "UPDATE tasks SET status = 'blocked', "
             + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                if release_claim else "")
+            + ("block_kind = ?, block_recurrences = 1, " if block_kind else "")
             + "consecutive_failures = ?, last_failure_error = ? "
             "WHERE id = ? AND status IN ('running', 'ready', 'review')",
-            (failures, error, task_id),
+            ((block_kind,) if block_kind else ()) + (failures, error, task_id),
         )
         payload = {
             "failures": failures,
             "effective_limit": effective_limit,
             "limit_source": limit_source,
             "error": error,
+            # The one line a notice quotes: the worker's own exception when it named one.
+            "error_line": _failure_line(error),
             "trigger_outcome": outcome,
             "retry_status": retry_status,
         }
+        if block_kind:
+            payload["block_kind"] = block_kind
         run_id = None
         if end_run:
             # Only the spawn path has an open run to close.
@@ -2345,6 +2504,7 @@ def _run_reclaim_phase(
     # went back to ``ready`` and the respawn guard defers them until quota clears.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
+    result.interrupted.extend(getattr(detect_crashed_workers, "_last_interrupted", []))
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
