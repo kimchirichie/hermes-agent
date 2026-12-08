@@ -616,3 +616,65 @@ def test_a_skill_installed_in_another_sessions_repo_broadcasts_skills_changed(wa
 
 def test_projects_sig_omits_profiles_with_no_store(watcher_home):
     assert server._projects_sig() == {}
+
+
+def test_tick_defaults_to_five_seconds_and_reads_env_then_config(monkeypatch):
+    monkeypatch.delenv("HERMES_CHANGE_WATCH_TICK_S", raising=False)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", dict)
+    assert server._change_watch_tick_s() == 5.0
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {"desktop": {"change_watch_tick_s": 2}})
+    assert server._change_watch_tick_s() == 2.0
+    monkeypatch.setenv("HERMES_CHANGE_WATCH_TICK_S", "1.5")
+    assert server._change_watch_tick_s() == 1.5
+    monkeypatch.setenv("HERMES_CHANGE_WATCH_TICK_S", "0")
+    assert server._change_watch_tick_s() == 0.25
+    monkeypatch.setenv("HERMES_CHANGE_WATCH_TICK_S", "nope")
+    assert server._change_watch_tick_s() == 5.0
+
+
+def test_peers_gate_and_idle_change_is_caught_up_on_connect(watcher_home, monkeypatch):
+    home, events = watcher_home
+    (home / "cron" / "jobs.json").write_text("[]")
+    monkeypatch.setattr(server, "_live_transports", set())
+    monkeypatch.setattr(server, "_stdio_is_rpc_channel", False)
+    assert server._watcher_has_peers() is False
+
+    server._broadcast_watched_changes(now=0.0)  # seed baselines (a client was attached once)
+    (home / "cron" / "jobs.json").write_text('[{"id": 1}]')
+    # idle: the loop runs no pass, so nothing is read or lost
+    assert events == []
+    monkeypatch.setattr(server, "_live_transports", {object()})
+    assert server._watcher_has_peers() is True
+    server._broadcast_watched_changes(now=10.0)  # first pass after connect
+    assert [e for e, _ in events] == ["cron.changed"]
+
+
+def test_loop_skips_dir_walks_when_idle(monkeypatch):
+    import threading
+    calls = []
+    monkeypatch.setattr(server, "_skin_watcher_started", False)
+    monkeypatch.setattr(server, "_note_skin_broadcast", lambda: None)
+    monkeypatch.setattr(server, "_live_transports", set())
+    monkeypatch.setattr(server, "_stdio_is_rpc_channel", False)
+    monkeypatch.setattr(server, "_change_watch_tick_s", lambda: 0.01)
+    monkeypatch.setattr(server, "_broadcast_skin_if_changed", lambda: calls.append("skin"))
+    monkeypatch.setattr(server, "_broadcast_watched_changes", lambda *a, **k: calls.append("watched"))
+    monkeypatch.setattr(server, "_groups_sig", lambda: calls.append("groups") or {})
+    monkeypatch.setattr(server, "_wake_room_drivers", lambda: calls.append("wake"))
+    stop = threading.Event()
+    real_sleep = time.sleep
+
+    def fast_sleep(_seconds):
+        if stop.is_set():
+            raise SystemExit
+        real_sleep(0.01)
+    monkeypatch.setattr(server.time, "sleep", fast_sleep)
+    server._ensure_skin_watcher()
+    real_sleep(0.15)
+    assert "groups" in calls and "wake" in calls
+    assert "skin" not in calls and "watched" not in calls
+    n = len(calls)
+    monkeypatch.setattr(server, "_live_transports", {object()})
+    real_sleep(0.15)
+    assert "skin" in calls[n:] and "watched" in calls[n:]
+    stop.set()

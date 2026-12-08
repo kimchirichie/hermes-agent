@@ -1043,6 +1043,34 @@ def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_f
         _broadcast_global_event(event, payload)
 
 
+# Seconds between watcher passes. The per-event intervals above are floors on top of it. 5 s means a session,
+# group or cron change another process made reaches an open Desktop/TUI window up to ~5 s later than before.
+_CHANGE_WATCH_TICK_DEFAULT_S = 5.0
+
+# With no client attached a broadcast has nowhere to go, so an idle tick only refreshes the room-store signatures
+# ``_wake_room_drivers`` reads (``_groups_sig`` fills that cache) and records no baseline. The first pass after a
+# client connects compares every watch with its last broadcast signature, so whatever moved while idle fires once.
+
+
+def _change_watch_tick_s() -> float:
+    """``HERMES_CHANGE_WATCH_TICK_S`` env, else ``desktop.change_watch_tick_s`` in config.yaml, else 5 s (min 0.25)."""
+    raw = os.environ.get("HERMES_CHANGE_WATCH_TICK_S")
+    if raw is None:
+        with contextlib.suppress(Exception):  # health: allow BLE001 -- a bad config must not stop the watcher
+            from hermes_cli.config import cfg_get, load_config_readonly
+            raw = cfg_get(load_config_readonly(), "desktop", "change_watch_tick_s", default=None)
+    try:
+        return max(0.25, float(raw)) if raw is not None else _CHANGE_WATCH_TICK_DEFAULT_S
+    except (TypeError, ValueError):
+        return _CHANGE_WATCH_TICK_DEFAULT_S
+
+
+def _watcher_has_peers() -> bool:
+    """A client transport is attached, or stdout is the stdio TUI's RPC channel (broadcasts go there)."""
+    with _live_transports_lock:
+        return bool(_live_transports) or _stdio_is_rpc_channel
+
+
 def _broadcast_watched_changes(now: float | None = None) -> None:
     """One pass: recompute due signatures, broadcast events whose signature moved.
     First sighting seeds silently so a gateway boot never fires a refresh storm. *now* pins the
@@ -1089,12 +1117,14 @@ def _ensure_skin_watcher() -> None:
 
     def _loop() -> None:
         while True:
-            time.sleep(0.5)
-            # A failed skin pass or wake must never end this thread: every push (skin, sessions,
-            # groups...) runs on it.
-            with contextlib.suppress(Exception):  # health: allow BLE001 -- the next pass re-reads every skin signature
-                _broadcast_skin_if_changed()
-            _broadcast_watched_changes()
+            time.sleep(_change_watch_tick_s())
+            # A failed tick must never end this thread: every push (skin, sessions, groups...) runs on it.
+            with contextlib.suppress(Exception):  # health: allow BLE001 -- the next tick retries
+                if _watcher_has_peers():
+                    _broadcast_skin_if_changed()
+                    _broadcast_watched_changes()
+                else:
+                    _groups_sig()
             with contextlib.suppress(Exception):  # health: allow BLE001 -- the driver's own idle poll still runs
                 _wake_room_drivers()
     threading.Thread(target=_loop, name="hermes-change-watcher", daemon=True).start()
