@@ -11,6 +11,7 @@ org's private repos (#122689).
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -55,6 +56,51 @@ def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
     return value
 
 
+def _graphql(query: str, profile_home: str | None, *, tolerate_field_denial: bool = False):
+    """``_api('graphql', ...)`` that keeps the payload when a FIELD is unreadable.
+
+    ``gh`` exits non-zero on ANY GraphQL error even when the response carries the data
+    we asked for. A fine-grained PAT is FORBIDDEN on some subfields — classic
+    ``branchProtectionRule`` among them — and discarding that payload is what produced
+    ``head_sha: null`` + ``classification: infra`` on merged PRs (t_0a204f22). When the
+    caller only needs always-readable fields, keep the partial data and let it decide.
+    """
+    try:
+        return _api("graphql", query=query, profile_home=profile_home)
+    except subprocess.CalledProcessError as exc:
+        if tolerate_field_denial:
+            partial = _partial_data(exc.stdout)
+            if partial is not None:
+                return partial
+        raise
+    except ValueError:
+        raise
+
+
+# GraphQL error types that mean "this login may not read that FIELD", not "the read
+# failed": the rest of the payload is still authoritative. UNAUTHORIZED is NOT here —
+# that is a missing login and must surface as auth.
+_FIELD_DENIAL_TYPES = frozenset({"FORBIDDEN", "INSUFFICIENT_SCOPES"})
+
+
+def _partial_data(stdout: str | None):
+    """GraphQL payload whose only errors are field-level denials, else None."""
+    if not stdout:
+        return None
+    try:
+        payload = json.loads(stdout)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict) or not payload.get("data"):
+        return None
+    errors = payload.get("errors") or []
+    if not errors or not all(isinstance(e, dict) and e.get("type") in _FIELD_DENIAL_TYPES
+                             for e in errors):
+        return None
+    return payload
+
+
+
 class _GateAuthError(RuntimeError):
     """gh was refused at HTTP 401/403/404 (or GraphQL returned no repository):
     this profile's login cannot see the repo — an identity problem to fix, not
@@ -94,6 +140,16 @@ def _gh_env(profile_home: str | None) -> dict[str, str] | None:
     instead of overlaying the whole scope (#134669: the gh child never needs
     the assignee's provider keys or adapter secrets).
     ``None`` keeps the ambient env — unassigned cards behave exactly as before.
+
+    A profile with no login of its own reads as the HOST login instead of failing
+    closed on a config dir that does not exist (t_f8543017). Failing closed made
+    every PR-contract card assigned to a profile that has never been given a
+    GitHub identity permanently unclosable — mumu, sarah and rick hold no
+    ``GH_TOKEN`` and no ``<profile>/gh/hosts.yml``, and the gateway serves cards
+    from the launch home, so ``gh`` exited 4 ("no login") on fused, deployed work
+    (omni-pipeline#1232 closed as ``auth``; already-merged PR, nothing missing).
+    The read stays read-only board verification, and :func:`_gh_login` stamps
+    which login produced it on the receipt, so it is never silent.
     """
     if not profile_home:
         return None
@@ -101,6 +157,7 @@ def _gh_env(profile_home: str | None) -> dict[str, str] | None:
     from terminal_backends.local import _is_routed_home, hermes_subprocess_env, served_profile_child_env
     base = hermes_subprocess_env(inherit_credentials=False)
     routed = _is_routed_home(profile_home)
+    host_config = os.environ.get("GH_CONFIG_DIR") or ""
     if routed:
         # The launcher's own gh login must not reach the child: GH_TOKEN/GITHUB_TOKEN are
         # already scrubbed by hermes_subprocess_env, but the enterprise trio (GH_HOST,
@@ -114,11 +171,32 @@ def _gh_env(profile_home: str | None) -> dict[str, str] | None:
     env.update((key, scope[key]) for key in _GH_GITHUB_LOGIN_KEYS if scope.get(key))
     env.update((key, scope[key]) for key in _GH_TRANSPORT_KEYS if key in scope)  # NO_PROXY= clears
     if routed and not (env.keys() & set(_GH_GITHUB_LOGIN_KEYS)):
-        # HOME/XDG_CONFIG_HOME are still the launch process's: without a login of its own the
-        # child would fall through to ~/.config/gh/hosts.yml — the ambient login. Pin gh's config
-        # to a profile-owned dir so it fails "not logged in" (exit 4 -> auth) instead.
-        env["GH_CONFIG_DIR"] = str(Path(profile_home) / "gh")
+        # HOME/XDG_CONFIG_HOME are still the launch process's, so an unset GH_CONFIG_DIR
+        # means gh reads the HOST user's login. Prefer a profile-owned config when one
+        # exists (it is that profile's identity), then the host's, then gh's own default.
+        own = Path(profile_home) / "gh"
+        if (own / "hosts.yml").is_file():
+            env["GH_CONFIG_DIR"] = str(own)
+        elif host_config:
+            env["GH_CONFIG_DIR"] = host_config
+        # else: leave it unset — gh falls through to the host user's ~/.config/gh.
     return env
+
+
+def _gh_login(profile_home: str | None) -> str:
+    """Which login reads the repository: the card's profile, or the host's own.
+
+    Recorded on every receipt so a read made by the host login is visible instead of
+    silent (#122689): ``profile`` means the assignee's own credentials answered.
+    """
+    if not profile_home:
+        return "host"
+    from agent.secret_scope import build_profile_secret_scope
+    scope = build_profile_secret_scope(Path(profile_home))
+    if any(scope.get(key) for key in _GH_GITHUB_LOGIN_KEYS):
+        return "profile"
+    return "profile" if (Path(profile_home) / "gh" / "hosts.yml").is_file() else "host"
+
 
 
 def _assignee_profile_home(assignee: str | None) -> str | None:
@@ -143,20 +221,30 @@ def collect_acceptance(contract: str, published_pr: str | None,
                            "Use kanban_block if human input is needed; receipts remain on the task event log."}
     try:
         profile_home = _assignee_profile_home(assignee)
+        receipt["login"] = _gh_login(profile_home)
         declared = _PR.fullmatch(contract)
         url = contract if declared else published_pr
         match = _PR.fullmatch(url or "")
         if not match or (not declared and match[1] != contract) or (declared and published_pr and published_pr != contract):
             receipt["detail"] = "Supply metadata.published_pr matching the persisted completion contract."
-            return receipt
+            return _settle(receipt)
         repo, number = match[1], int(match[2])
         receipt["pr_url"] = url
         owner, name = repo.split("/")
-        query = f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{pullRequest(number:{number:d}){{headRefOid baseRefName state\n            baseRef{{branchProtectionRule{{requiredStatusChecks{{context app{{databaseId}}}}}}}}}}}}}}'
-        repository = _api("graphql", query=query, profile_home=profile_home)["data"]["repository"]
+        query = (f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)})'
+                 f'{{pullRequest(number:{number:d})'
+                 '{headRefOid baseRefName state merged mergeCommit{oid} reviewDecision\n'
+                 '            baseRef{branchProtectionRule{requiredStatusChecks'
+                 '{context app{databaseId}}}}}}}')
+        # A fine-grained PAT is FORBIDDEN on classic branchProtectionRule, and gh fails the
+        # whole call on that one field error. Keep the payload: head/state/merge are the
+        # fields this gate actually needs (t_0a204f22).
+        payload = _graphql(query, profile_home, tolerate_field_denial=True)
+        repository = payload["data"]["repository"]
         if repository is None:
             # A private repo the login cannot read resolves to null, not an error.
             raise _GateAuthError(f"HTTP 404 on graphql {repo}")
+        denied = bool(payload.get("errors"))
         pr = repository["pullRequest"]
         sha, branch = pr["headRefOid"], pr["baseRefName"]
         receipt["head_sha"] = sha
@@ -164,17 +252,41 @@ def collect_acceptance(contract: str, published_pr: str | None,
             raise ValueError("PR is closed or current head is unavailable")
         protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
         required = {(r["context"], (r.get("app") or {}).get("databaseId")) for r in protection.get("requiredStatusChecks", [])}
-        rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
-                     paginate=True, profile_home=profile_home)
-        for page in rules:
-            for rule in page:
-                if rule["type"] == "required_status_checks":
-                    required.update((r["context"], r.get("integration_id"))
-                                    for r in rule["parameters"]["required_status_checks"])
+        if pr["state"] == "MERGED" and pr.get("merged"):
+            # A merged PR is finished work, and there is no head left to demand check-runs
+            # for. GitHub enforced whatever the repository requires at merge time; the merge
+            # commit is the terminal evidence (t_0a204f22). Required contexts, when the
+            # policy was readable, are recorded for the audit trail but do not veto.
+            #
+            # This short-circuit runs BEFORE the rules read on purpose (t_f8543017). Both
+            # policy reads need rights a lane token cannot hold: the GraphQL
+            # branchProtectionRule field is FORBIDDEN to every fine-grained PAT and App
+            # token, and `GET /branches/{b}/protection` needs repository administration. A
+            # merged PR must never be held open by a read about a policy the merge already
+            # satisfied, or shipped work becomes unclosable in every lane without admin.
+            receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
+            # Three states, not two (t_cedd6cfe): a refused policy read must be RECORDED,
+            # never silently dropped. The merge is still terminal evidence, so this does
+            # not veto - but the receipt says the policy was unreadable.
+            receipt["protection"] = (
+                {"state": "unreadable",
+                 "reason": "GraphQL branchProtectionRule FORBIDDEN for this login"}
+                if denied else {"state": "readable"})
+            return _settle(_merged_acceptance(receipt, repo, number, pr, sha, profile_home))
+        # Read the branch's required-check policy: THREE outcomes, not two (t_cedd6cfe).
+        # See :func:`_read_required_policy` for why "denied" alone is not unreadability.
+        required, rules_error = _read_required_policy(repo, branch, required, profile_home)
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
+        if denied and not required:
+            # Neither read established a policy: the GraphQL field was refused and the rules
+            # read gave nothing (or was refused outright). This is UNREADABLE, not "no checks".
+            return _settle(_unreadable_policy_acceptance(
+                receipt, repo, number, sha, pr, profile_home,
+                _unreadable_reason(rules_error)))
+        receipt["protection"] = {"state": "readable"}
         if not required:
             receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
-            return receipt
+            return _settle(receipt)
         pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
                      paginate=True, profile_home=profile_home)
         runs = [run for page in pages for run in page["check_runs"]]
@@ -214,22 +326,257 @@ def collect_acceptance(contract: str, published_pr: str | None,
         current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
         if current["head"]["sha"] != sha or current["base"]["ref"] != branch or (current["state"] == "closed" and not current.get("merged")):
             receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
-            return receipt
+            return _settle(receipt)
         first = next((x for x in outcomes if x != "success"), "missing" if not outcomes else "success")
         # Waiting never clears a real failure, so one is named ahead of a check still pending.
         receipt["classification"] = "failure" if first == "pending" and "failure" in outcomes else first
         receipt["ok"] = receipt["classification"] == "success"
-        return receipt
+        return _settle(receipt)
     except _GateAuthError as exc:
-        login = f"assignee profile {assignee!r}'s gh login" if assignee else "the ambient gh login"
+        if not assignee:
+            login = "the ambient gh login"
+        elif receipt.get("login") == "profile":
+            login = f"assignee profile {assignee!r}'s gh login"
+        else:
+            login = (f"the host gh login (profile {assignee!r} has no login of its own, and "
+                     f"neither login can read the repository)")
         receipt.update(classification="auth",
                        detail=f"GitHub refused the acceptance read ({exc}) as {login}; "
                               "fix that profile's GitHub credentials/access to the repository, then retry completion.")
-        return receipt
+        return _settle(receipt)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
         # Never persist gh stderr (credentials/host details); the failed phase is actionable.
-        receipt.update(classification="infra", detail="GitHub acceptance evidence unavailable or incomplete; check gh authentication/API access and retry.")
+        receipt.update(classification="infra",
+                       detail="The acceptance checker could not read GitHub: the API read failed or "
+                              "returned incomplete evidence. This is a checker-side failure, not a "
+                              "judgement on the card's work.",
+                       recovery="Retry completion when GitHub is readable again. No work change is implied; "
+                                "use kanban_block only if the card cannot wait.")
+        return _settle(receipt)
+
+
+# A classification that says "the checker could not read GitHub", not "the work is
+# unverified". Downstream sweeps read ``receipt["cause"]`` to tell the two apart.
+_CHECKER_CLASSIFICATIONS = frozenset({"auth", "infra", "stale"})
+
+
+def _settle(receipt: dict) -> dict:
+    """Stamp ``cause`` so a failed read is never read as a work defect (t_0a204f22)."""
+    if not receipt.get("ok"):
+        receipt["cause"] = ("checker" if receipt.get("classification") in _CHECKER_CLASSIFICATIONS
+                            else "work")
+    return receipt
+
+
+def _merged_acceptance(receipt: dict, repo: str, number: int, pr: dict, sha: str,
+                       profile_home: str | None) -> dict:
+    """A merged PR is terminal evidence: verify the merge commit and the reviews at the
+    merged head instead of demanding check-runs for a head that no longer exists."""
+    merge_oid = ((pr.get("mergeCommit") or {}).get("oid") or "")
+    receipt["merge_commit"] = merge_oid or None
+    receipt["review_decision"] = pr.get("reviewDecision")
+    receipt["checks"] = []
+    if not re.fullmatch(r"[0-9a-f]{40}", merge_oid):
+        receipt.update(
+            classification="missing",
+            detail="PR is MERGED but GitHub returned no merge commit for it, so neither the "
+                   "merge nor the required checks can be verified.",
+            recovery="Record the merge commit on the card, or complete it through the board's "
+                     "own review path; do not force completion.")
         return receipt
+    verified = False
+    try:
+        commit = _api(f"repos/{repo}/commits/{merge_oid}", profile_home=profile_home)
+        verified = isinstance(commit, dict) and commit.get("sha") == merge_oid
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
+        verified = False
+    approvals = _merged_head_approvals(repo, number, sha, profile_home)
+    receipt["merge_commit_verified"] = verified
+    receipt["approvals"] = approvals
+    receipt["classification"] = "merged"
+    receipt["ok"] = True
+    protection_note = ""
+    if (receipt.get("protection") or {}).get("state") == "unreadable":
+        # Never silent (t_cedd6cfe): the merge stands, and the receipt says the policy read
+        # was refused so nobody later mistakes this for a verified-policy completion.
+        protection_note = (f" Protection state could not be read: "
+                           f"{(receipt.get('protection') or {}).get('reason')}.")
+    receipt["detail"] = (
+        f"PR is merged as {merge_oid} (head {sha}); the merge is terminal evidence of the "
+        f"published work. Merge commit readable: {'yes' if verified else 'no'}; "
+        f"approving reviews recorded: {len(approvals)}; reviewDecision: {receipt['review_decision']}."
+        + protection_note
+    )
+    receipt["recovery"] = "No action: the PR is merged and the card can complete."
+    return receipt
+
+
+def _read_required_policy(repo: str, branch: str, required: set,
+                          profile_home: str | None) -> tuple[set, str | None]:
+    """Union the REST ``/rules/branches`` required checks into *required*.
+
+    Returns ``(required, error)`` where *error* is the refusal text when the rules read
+    itself failed, else None. This is one of the three policy states (t_cedd6cfe): the
+    caller combines it with the GraphQL ``branchProtectionRule`` outcome.
+
+    ``denied`` on the GraphQL side is NOT unreadability by itself: that field is FORBIDDEN
+    to every fine-grained PAT / App token, so it is refused for most lanes while
+    ``/rules/branches`` answers the same policy fine. Only when this read also yields no
+    policy do we genuinely lack one.
+    """
+    try:
+        rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
+                     paginate=True, profile_home=profile_home)
+    except _GateAuthError as exc:
+        return required, str(exc)
+    for page in rules:
+        for rule in page:
+            if rule["type"] == "required_status_checks":
+                required.update((r["context"], r.get("integration_id"))
+                                for r in rule["parameters"]["required_status_checks"])
+    return required, None
+
+
+def _unreadable_reason(rules_error: str | None) -> str:
+    """The human-readable reason a policy could not be established (recorded on the receipt)."""
+    reason = "GraphQL branchProtectionRule FORBIDDEN"
+    if rules_error:
+        return reason + f"; rules read refused ({rules_error})"
+    return reason + "; /rules/branches returned no required status checks"
+
+
+def _unreadable_policy_acceptance(receipt: dict, repo: str, number: int, sha: str, pr: dict,
+                                  profile_home: str | None, reason: str) -> dict:
+    """The required-check POLICY could not be read. Decide on evidence that does not need it.
+
+    Three states, not two (t_cedd6cfe). This is the third one. The freeze it fixes: on
+    OminousApp#936 the GraphQL ``branchProtectionRule`` field was FORBIDDEN to the lane's
+    App token and ``/rules/branches`` answered nothing, so the policy read as "no required
+    checks" and the card was refused for two days while its APPROVED, green PR had already
+    merged and deployed. A credential fault must never become a work stoppage.
+
+    The rule, and why it is not a hole:
+      * An unapproved head still refuses. Nothing here waves through a PR that no reviewer
+        accepted, and nothing here grants a merge - this gate runs at completion time, on a
+        PR that already exists.
+      * An APPROVED head still requires every check-run on that exact head to be green.
+        Without a policy we cannot name the REQUIRED contexts, so we demand the strongest
+        evidence we can read: every check-run at ``sha`` succeeded and none is pending.
+      * Whatever we decided, ``protection`` records ``unreadable`` and the reason, so the
+        receipt is never silent about the missing read.
+    """
+    receipt["protection"] = {"state": "unreadable", "reason": reason}
+    decision = pr.get("reviewDecision")
+    receipt["review_decision"] = decision
+    if decision != "APPROVED":
+        # Still refuses - the card's requirement is only that an unapproved head keeps
+        # blocking. The classification stays a CHECKER fact (``infra`` / cause ``checker``):
+        # the read failed, so no verdict on the work is possible, and the retry budget is
+        # not spent on a credential fault. The missing approval is named in the detail so
+        # the next reader sees both facts, and the unreadable policy is recorded above.
+        receipt.update(
+            classification="infra",
+            detail=(f"The branch-protection policy could not be read ({reason}), so the "
+                    f"required-check set is unknown, and no approving review is recorded at "
+                    f"head {sha} (reviewDecision: {decision or 'none'}). This is a checker-side "
+                    f"read failure, not a verdict on the card's work; the head is not accepted "
+                    f"because it has no approval."),
+            recovery=("Get an approving review at this head, or retry completion once the "
+                      "protection policy is readable. No work change is implied by the read "
+                      "failure itself."))
+        return receipt
+    # APPROVED: demand green check-runs at the exact head, the strongest readable evidence.
+    try:
+        pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
+                     paginate=True, profile_home=profile_home)
+        runs = [run for page in pages for run in page["check_runs"]]
+        if len({r["id"] for r in runs}) != pages[0]["total_count"]:
+            raise ValueError("Incomplete check-run pagination")
+    except (_GateAuthError, OSError, subprocess.SubprocessError, ValueError, KeyError,
+            TypeError, IndexError):
+        receipt.update(
+            classification="infra",
+            detail=(f"The branch-protection policy could not be read ({reason}), and the "
+                    f"check-runs at head {sha} could not be read either, so neither the "
+                    f"policy nor the head's CI is verifiable. The card's work is not judged."),
+            recovery="Retry completion when GitHub's check-run read is available again.")
+        return receipt
+    outcomes = []
+    for run in runs:
+        classification = _classify(run, sha, run.get("conclusion"), True)
+        outcomes.append(classification)
+        receipt["checks"].append({"name": run["name"], "id": run["id"],
+            "url": run.get("html_url"), "head_sha": run.get("head_sha"),
+            "classification": classification, "conclusion": run.get("conclusion")})
+    # Old-head successes are never transferable, and a pending run is not a success.
+    if not outcomes:
+        receipt.update(
+            classification="infra",
+            detail=(f"The branch-protection policy could not be read ({reason}), and head "
+                    f"{sha} carries no check-runs, so nothing about its CI can be verified."),
+            recovery="Retry completion when the head has check-runs, or use a local-only "
+                     "contract for a task with no CI.")
+        return receipt
+    # Re-read the PR: the head must still be the one the approvals and runs describe.
+    try:
+        current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
+        if current["head"]["sha"] != sha:
+            receipt.update(classification="stale",
+                           detail="PR head changed while collecting evidence; retry.")
+            return receipt
+    except (_GateAuthError, OSError, subprocess.SubprocessError, ValueError, KeyError,
+            TypeError, IndexError):
+        receipt.update(
+            classification="infra",
+            detail=(f"The branch-protection policy could not be read ({reason}), and the PR "
+                    f"head could not be re-read to confirm the evidence still applies."),
+            recovery="Retry completion when GitHub's PR read is available again.")
+        return receipt
+    worst = next((x for x in outcomes if x != "success"), None)
+    if worst is not None:
+        receipt.update(
+            classification=worst,
+            detail=(f"The branch-protection policy could not be read ({reason}), so the "
+                    f"required-check set is unknown; judged instead on every check-run at "
+                    f"head {sha}, where at least one is {worst}. The work is not accepted."),
+            recovery="Fix the failing/pending checks at this head, then retry completion.")
+        return receipt
+    receipt.update(
+        classification="success",
+        ok=True,
+        detail=(f"The branch-protection policy could not be read ({reason}), so the "
+                f"required-check set is unknown. The card completes on the readable evidence "
+                f"instead: head {sha} is APPROVED and all {len(outcomes)} check-run(s) at "
+                f"that head are green. Protection state could not be read: {reason}."),
+        recovery="No action: the head is APPROVED and green; the unreadable policy is "
+                 "recorded on this receipt.")
+    return receipt
+
+
+def _merged_head_approvals(repo: str, number: int, sha: str,
+                           profile_home: str | None) -> list[dict]:
+    """Approving reviews on the PR, with the commit each approved. Best-effort: the merge
+    itself already proves acceptance, so an unreadable review list is not a veto."""
+    try:
+        pages = _api(f"repos/{repo}/pulls/{number}/reviews?per_page=100",
+                     paginate=True, profile_home=profile_home)
+    except (_GateAuthError, OSError, subprocess.SubprocessError,
+            ValueError, KeyError, TypeError, IndexError):
+        return []
+    approvals = []
+    for page in pages:
+        for review in page:
+            if review.get("state") != "APPROVED":
+                continue
+            commit = review.get("commit_id") or ""
+            approvals.append({
+                "id": review.get("id"),
+                "user": (review.get("user") or {}).get("login"),
+                "commit": commit,
+                "at_head": commit == sha,
+                "submitted_at": review.get("submitted_at"),
+            })
+    return approvals
 
 
 def _record_unverifiable_status(receipt: dict, status: dict, sha: str, app_id: int) -> str:
