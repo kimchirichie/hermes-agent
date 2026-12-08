@@ -215,6 +215,8 @@ async def await_idle(runner) -> bool:
     still live, a WARNING names every unit and the wait continues. Wedged chat turns (no activity
     past ``agent.gateway_timeout``) and restart-safe external cron runs never hold it.
     """
+    if getattr(runner, "_restart_phased", False):
+        return await _await_idle_phased(runner)
     force = getattr(runner, "_restart_force_event", None)
     if force is None:
         force = runner._restart_force_event = asyncio.Event()
@@ -226,7 +228,7 @@ async def await_idle(runner) -> bool:
     loop = asyncio.get_running_loop()
     started = loop.time()
     next_warn = started + warn_every
-    last_status = 0.0
+    last_status = float("-inf")  # publish restart_requested on the first tick: workers read it
     while not _idle(runner):
         now = loop.time()
         if now >= next_warn:
@@ -247,10 +249,83 @@ async def await_idle(runner) -> bool:
     return True
 
 
+async def _await_idle_phased(runner) -> bool:
+    """``await_idle`` under ``agent.restart_phased``: board first, sessions next, ONE deadline.
+
+    True when the gateway went idle inside the deadline, False when the force path (an explicit
+    force, or the deadline minus the stop reserve) begins. Nothing here waits past the deadline:
+    cron, delegations and background units do not hold the wait once force starts. A wait that
+    ends without a stop (cancelled, crashed) clears the request's deadline and phase.
+    """
+    from gateway import restart_phases
+    force = getattr(runner, "_restart_force_event", None)
+    if force is None:
+        force = runner._restart_force_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    stopping = False
+    try:
+        restart_phases.anchor_deadline(runner, loop.time())
+        started = runner._restart_anchor_at
+        if force.is_set():
+            stopping = True
+            return False
+        logger.info("Restart requested (phased, deadline %.0fs): board first, sessions last: %s",
+                    runner._restart_phase_settings.deadline_s, _log_view(runner._describe_active_work()))
+        while True:
+            now = loop.time()
+            phase = await asyncio.to_thread(restart_phases.tick, runner, now)
+            if phase == restart_phases.FORCE:
+                logger.warning("Restart deadline: stopping now (+%.1fs of %.0fs) and interrupting: %s",
+                               now - started, runner._restart_phase_settings.deadline_s,
+                               _log_view(runner._describe_active_work()))
+                stopping = True
+                return False
+            if _idle(runner):
+                logger.info("Restart wait complete after %.1fs in phase %s: gateway idle; restarting",
+                            now - started, phase)
+                stopping = True
+                return True
+            try:
+                await asyncio.wait_for(force.wait(), timeout=_POLL_S)
+            except TimeoutError:
+                continue
+            logger.warning("Forced restart: stopping now and interrupting: %s", _log_view(runner._describe_active_work()))
+            stopping = True
+            return False
+    finally:
+        if not stopping:
+            restart_phases.clear_request(runner)
+            runner._scale_to_zero_status("draining", "restart phase: status clear failed")
+
+
+def _reload_phase_settings(runner) -> None:
+    """Re-read the phased/ordered flags and assign BOTH runner fields (§8, r1 I1). Never raises."""
+    try:
+        from gateway.restart_phases import load_phase_settings
+
+        settings = load_phase_settings()
+    except Exception:
+        logger.warning("Restart phase settings could not be re-read at request time; keeping the boot values",
+                       exc_info=True)
+        return
+    runner._restart_phase_settings = settings
+    runner._restart_phased = settings is not None
+    runner._restart_sessions_at = None
+
+
 def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
-    """Schedule the restart-when-idle task (idempotent). Admission stays open until ``stop()``."""
+    """Schedule the restart-when-idle task (idempotent). Admission stays open until ``stop()``.
+
+    The phase settings are re-read HERE, not only at boot (``run_runtime_init.py`` is the only
+    other reader): a config edit made between boot and the request — enabling or rolling back
+    ``agent.restart_ordered`` — must take effect without a restart. Both fields are reassigned,
+    because ``await_idle`` branches on ``runner._restart_phased`` and ``_update_runtime_status``
+    gates the publication on it, so updating only the settings object would leave the edit inert
+    until the next boot (§8, r1 I1).
+    """
     if runner._restart_task_started:
         return False
+    _reload_phase_settings(runner)
     runner._restart_requested = True
     runner._restart_detached = detached
     runner._restart_via_service = via_service
@@ -289,6 +364,9 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
             chat_restart = getattr(runner, "_restart_command_source", None) is not None
             runner._restart_command_source = None  # a /restart's requester: the next restart is not theirs
             runner._restart_force_event = None
+            if getattr(runner, "_restart_phased", False):
+                from gateway.restart_phases import clear_request
+                clear_request(runner)
             budgets = runner.__dict__.pop("_budgets_before_force", None)
             if budgets is not None:  # the force expected a stop that never came: drain as before it
                 runner._restart_drain_timeout, runner._cron_drain_timeout = budgets

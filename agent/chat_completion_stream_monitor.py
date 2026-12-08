@@ -34,6 +34,7 @@ class StreamingWaitMonitor:
     _lifetime = StreamLifetime(0.0)  # opt-in agent.stream_max_lifetime; real clock set when the monitor starts
     _lifetime_kill = None  # (attempt id, elapsed s) of the latest cap kill
     _released_attempt = 0  # the attempt the worker's except path last caught (it let go of it)
+    _restart_pause_attempt = 0  # the attempt this monitor cut for a restart pause (0 = none)
 
     def _claims_liveness(self) -> bool:
         since = self._liveness_withheld_at
@@ -111,6 +112,64 @@ class StreamingWaitMonitor:
                 f"{self._same_attempt_kills} stale-stream kills; request abandoned.")
         else:  # the copy names the setting, like a cap kill that did unwind
             self._abandon_error = StreamLifetimeExceeded(elapsed, self._lifetime.cap)
+        self._call_done.set()
+
+    def _check_restart_pause(self) -> None:
+        """``agent.restart_ordered``: cut the ONE provider request in flight at its pause deadline.
+
+        The deadline is ``min(restart_deadline_at, call_started + restart_request_completion_cap)``
+        (§3): anchored at the attempt's own start, so a call already older than the cap gets no
+        fresh budget. It never consults ``self._lifetime`` and never calls
+        ``resolve_stream_max_lifetime`` — that resolver floors a configured cap at the stale
+        timeout (180 s remote, 900 s local), which is exactly the floor this check exists to
+        bypass. The kill takes the abandon channel (``_abandon_wedged_worker``'s shape) rather
+        than the plain cancel: the plain cancel leaves ``result["error"]`` unset, ``run()``
+        returns ``None`` and the turn-level retry opens a second connection (r2 K3).
+        """
+        if self._call_done.is_set() or self._restart_pause_attempt:
+            return
+        lock = getattr(self, "stream_attempt_lock", None)
+        if lock is None:  # a monitor assembled without attempt tracking (no stream to cut)
+            return
+        with lock:
+            attempt = int(self.stream_attempt_state["current"])
+            started = self.stream_attempt_state.get("started_at")
+        # A released attempt (retry backoff) has no stream left to cut.
+        if not attempt or attempt == self._released_attempt or started is None:
+            return
+        from agent.restart_soft_stop import pause_deadline_reached
+
+        if not pause_deadline_reached(self.agent, started):
+            return
+        self._kill_for_restart_pause(attempt)
+
+    def _kill_for_restart_pause(self, attempt: int) -> None:
+        """End this call with a ``RestartPauseError`` through the abandon channel.
+
+        Order matters (plan §4.2.4): ``_request_cancelled`` is set BEFORE the abort so the
+        worker's transport error is treated as a cancel and the inner retry loop opens no
+        attempt 2; ``_abandon_error`` carries the pause so ``run()`` raises it whatever
+        ``deltas_were_sent`` says; ``_call_done`` stops the monitor.
+        """
+        from agent.restart_soft_stop import pause_error
+
+        err = pause_error(self.agent)
+        if err is None:  # the phase moved on between the check and the kill
+            return
+        self._restart_pause_attempt = attempt
+        model = self.api_kwargs.get("model", "unknown")
+        logger.warning(
+            "Restart pause (agent.restart_ordered): cutting stream attempt %s so this request is "
+            "not retried; the turn pauses for the gateway restart. model=%s", attempt, model)
+        self._quiet(self.agent._buffer_diagnostic_status,
+                    f"⏸️ Gateway restart: pausing this request (attempt {attempt}, model: {model}).")
+        killed = self._attempt_stream_response
+        self._request_cancelled["value"] = True
+        with contextlib.suppress(Exception):
+            self._cancel_current_stream_attempt("restart_pause_kill")
+            self.clients.close_once("restart_pause_kill")
+        self._shutdown_stale_attempt_socket(killed)
+        self._abandon_error = err
         self._call_done.set()
 
     def _poll_local_load_notice(self, now: float) -> bool:
@@ -296,6 +355,7 @@ class StreamingWaitMonitor:
                 self._mon.wait_notice.reset()
                 self._kill_stale_stream(_stale_elapsed)
             self._check_stream_lifetime()
+            self._check_restart_pause()
             if self.agent._interrupt_requested:
                 self._abort_for_interrupt(_stale_elapsed)
                 return

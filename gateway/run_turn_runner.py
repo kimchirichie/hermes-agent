@@ -1245,8 +1245,14 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                         and ctx.source.platform == Platform.LOCAL and _accepts_keyword(agent.run_conversation, "hold_silence_reply")):
                     kwargs["hold_silence_reply"] = True
                 try:
+                    # Arm the restart soft stop for THIS gateway chat turn only. A pending
+                    # graceful restart then stops the loop at its next step boundary instead of
+                    # holding "restart when idle" open (agent/restart_soft_stop.py); the flag is
+                    # cleared before any other kind of run can reuse a cached agent.
+                    agent._restart_soft_stop_eligible = True
                     result = agent.run_conversation(api_message, **kwargs)
                 finally:
+                    agent._restart_soft_stop_eligible = False
                     agent._silence_marker_needs_reply = False
             if captured is not None:
                 incoming = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])
