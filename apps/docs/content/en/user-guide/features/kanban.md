@@ -65,6 +65,28 @@ neutral **required** evidence cannot complete the card. Neither can zero-run
 acceptance, unreadable policy or GitHub API failures. A repository without required
 checks needs a local-only contract. `gh` must be authenticated with read access to
 the repository's checks and rules; no remote writes are performed by this gate.
+
+A **MERGED** PR is terminal evidence and always completes its card. There is no
+current head left to demand check-runs for, so the gate verifies the merge commit
+(read back from the REST commits API) and records the approving reviews against the
+merged head, instead of treating the absent head as a failure. Required contexts
+read from the base branch are recorded for the audit trail but do not veto the
+merge — GitHub enforced them when it merged. A merged PR GitHub returns without a
+merge commit cannot be verified and is refused `missing`. The gate also tolerates a
+GraphQL **field** denial: a fine-grained PAT is commonly FORBIDDEN on classic
+`branchProtectionRule`, and `gh` exits non-zero on that one error even though the
+head/state/merge fields are in the payload. The payload is kept; the read is only
+treated as failed when the fields it needs are genuinely missing.
+
+Every receipt carries a `cause`: `checker` means the acceptance **read** failed
+(`auth`, `infra`, `stale`) and the card's work was never judged; `work` means the
+evidence itself was missing or failing (`missing`, `failure`, `pending`,
+`unverifiable_app`). A `checker` failure is an outage of the gate, not a defect in
+the card: `kanban_complete` says so plainly, the open run is stamped
+`infrastructure`, and the card's retry budget is not spent — the respawn guard spaces
+the retries instead of parking the card as `blocker_auth` on the word
+"authentication" in the recovery text.
+
 Acceptance reads run as the **assignee agent's** `gh` login — its `GH_TOKEN` /
 `GH_CONFIG_DIR` from the agent's own `.env`, never the ambient login of the
 process completing the card. On multi-agent hosts (one GitHub identity per
@@ -145,6 +167,34 @@ or domain — into isolated queues. A new install has exactly one board
 called `default` (DB at `~/.hermes/kanban.db` for back-compat). Users who
 only want one stream of work never need to know about boards; the feature
 is opt-in.
+
+### Where each board's DB actually lives
+
+One slug maps to exactly one file, and the CLI, the dashboard, the gateway
+dispatcher and every spawned worker resolve it the same way:
+
+| Board | DB path |
+|---|---|
+| `default` | `<hermes-home>/kanban.db` — **back-compat alias, not a directory board** |
+| any other slug | `<hermes-home>/kanban/boards/<slug>/kanban.db` |
+
+`boards/default/` exists but holds metadata only (`board.json`,
+`attachments/`); it is **never** a database location. Do not create a
+`kanban.db` there — nothing reads it, so cards in it are invisible and
+`boards list` is the only thing that would ever look. `HERMES_KANBAN_DB`
+(injected into workers) overrides the file for that process.
+
+A board whose DB file exists, is non-empty, and has **no `tasks` table** is
+refused with an error rather than opened as an empty board: that shape means
+an initialization was interrupted or the file was replaced, and "repairing"
+it would silently turn a broken board into an empty one. `boards list` shows
+such a board as `UNREADABLE (<reason>)`, and the dispatcher quarantines it
+like a corrupt DB until the file changes. A 0-byte `kanban.db` is a normal
+fresh board and is initialized on first use.
+
+`hermes kanban create` prints the board it wrote to, and warns when that is
+not the active board — a card filed on `default` while you are looking at
+`personal` is durable and correct, just not on screen.
 
 Per-board isolation is absolute:
 

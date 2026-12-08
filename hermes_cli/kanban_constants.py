@@ -12,7 +12,8 @@ from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 VALID_INITIAL_STATUSES = {"running", "blocked"}
 
 # Typed block reasons (routing in ``_route_block``); ``None`` = legacy un-typed.
-VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
+# ``decision`` = waiting on a human choice (sticky like ``needs_input``; the blocker assigns the card to rick).
+VALID_BLOCK_KINDS = {"dependency", "needs_input", "decision", "capability", "transient"}
 
 # Claim window before the next tick reclaims a running task; long workers
 # ``heartbeat_claim`` or raise it via HERMES_KANBAN_CLAIM_TTL_SECONDS.
