@@ -130,9 +130,16 @@ def _profile_author(default: str = "specifier") -> str:
     return current_profile_name() or os.environ.get("USER") or default
 
 
-def _load_triage_task(task_id: str, *, allow_loop_parked: bool) -> tuple[Optional[kb.Task], str]:
-    """``(task, "")`` when the task is in triage and the caller may take it, else ``(None, reason)``."""
-    with kbc.connect_closing() as conn:
+def _load_triage_task(
+    task_id: str, *, allow_loop_parked: bool = False, board: Optional[str] = None,
+) -> tuple[Optional[kb.Task], str]:
+    """``(task, "")`` when the task is in triage and the caller may take it, else ``(None, reason)``.
+
+    ``board`` names the board to read explicitly; callers that already know which
+    board they are working on must pass it rather than rely on ambient board
+    resolution (the process-wide ``HERMES_KANBAN_BOARD`` / ``current`` pointer).
+    """
+    with kbc.connect_closing(board=board) as conn:
         task = kb.get_task(conn, task_id)
         held = not allow_loop_parked and is_loop_parked(conn, task_id)
     if task is None:
