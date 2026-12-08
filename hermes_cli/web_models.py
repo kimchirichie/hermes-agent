@@ -281,7 +281,8 @@ class VoiceLiveSessionRequest(BaseModel):
     ``engine`` names the row in ``speech.voice.live_engines.LIVE_ENGINES`` (``gpt-live`` when
     absent: the original GPT-Live-only body). GPT-Live needs the renderer's WebRTC ``sdp`` offer;
     the WebSocket engines mint a token instead. ``history`` seeds the voice model with prior text
-    turns; ``model``/``voice``/``resume_handle``/``no_search`` are Gemini Live's reconnect knobs."""
+    turns; ``model``/``voice``/``resume_handle``/``no_search`` are Gemini Live's reconnect knobs.
+    ``session_id`` / ``session_key`` / ``voice_active`` open the session's active-voice lease."""
     engine: str = "gpt-live"
     sdp: str = ""
     history: Optional[list[Any]] = None
@@ -289,6 +290,17 @@ class VoiceLiveSessionRequest(BaseModel):
     voice: Optional[str] = None
     resume_handle: str = ""
     no_search: bool = False
+    session_id: Optional[str] = None
+    session_key: Optional[str] = None
+    voice_active: Optional[bool] = None
+
+class VoiceLiveCloseRequest(BaseModel):
+    """POST /api/audio/voice-live/session/close: the chat session whose voice lease ends.
+
+    Idempotent, and safe to omit fields: closing a session that holds no lease is a no-op.
+    """
+    session_id: Optional[str] = None
+    session_key: Optional[str] = None
 
 class TTSLeaseRequest(BaseModel):
     """POST /api/audio/tts-lease: ``lease`` names the toggle/surface holding the lease

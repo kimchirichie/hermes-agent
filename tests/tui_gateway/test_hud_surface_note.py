@@ -17,6 +17,7 @@ import types
 import pytest
 
 from agent.prompt_builder import hud_surface_note
+from gateway.session_surface import turn_mode
 from tui_gateway import server
 
 FULL_KIT = {"read_window_below", "computer_use", "browser_navigate"}
@@ -70,8 +71,13 @@ class TestNoteContents:
 
 
 class TestTurnRouting:
+    """The note comes from THIS turn's mode (``gateway.session_surface.turn_mode``), never from a
+    session field: the same session alternates window, HUD and spoken delegation."""
+
     def test_hud_turn_gets_the_note(self):
-        assert server._hud_surface_note(_session(client_surface="hud")) == hud_surface_note(FULL_KIT)
+        agent = types.SimpleNamespace(valid_tool_names=set(FULL_KIT))
+
+        assert server._hud_surface_note(turn_mode("hud"), agent) == hud_surface_note(FULL_KIT)
 
     def test_default_desktop_session_with_tool_search_gets_the_note(self):
         """Real toolset resolution + real defer list: read_window_below is deferred, not dropped."""
@@ -82,22 +88,30 @@ class TestTurnRouting:
         agent = types.SimpleNamespace(enabled_toolsets=enabled, disabled_toolsets=None,
                                       valid_tool_names={"tool_search", "tool_describe", "tool_call"})
 
-        note = server._hud_surface_note(_session(client_surface="hud") | {"agent": agent})
+        note = server._hud_surface_note(turn_mode("hud"), agent)
 
         assert "read_window_below" in note and "through the tool_call bridge" in note
 
     def test_app_window_turn_gets_nothing(self):
-        assert server._hud_surface_note(_session(client_surface="")) == ""
+        agent = types.SimpleNamespace(valid_tool_names=set(FULL_KIT))
+
+        assert server._hud_surface_note(turn_mode(), agent) == ""
 
     def test_session_that_never_reported_a_surface_gets_nothing(self):
         """Every other client (TUI, dashboard, messaging) omits the field."""
-        assert server._hud_surface_note(_session()) == ""
+        agent = types.SimpleNamespace(valid_tool_names=set(FULL_KIT))
+
+        assert server._hud_surface_note(turn_mode(""), agent) == ""
+
+    def test_a_stale_session_surface_does_not_leak_into_the_note(self):
+        """A session left over from a HUD turn must not note a synthesized (text) turn."""
+        agent = types.SimpleNamespace(valid_tool_names=set(FULL_KIT))
+        _session(client_surface="hud")  # the remembered field a stale session carries
+
+        assert server._hud_surface_note(turn_mode(), agent) == ""
 
     def test_survives_an_agent_with_no_toolset_at_all(self):
-        session = _session(client_surface="hud")
-        session["agent"] = types.SimpleNamespace()
-
-        assert server._hud_surface_note(session) == ""
+        assert server._hud_surface_note(turn_mode("hud"), types.SimpleNamespace()) == ""
 
 
 class TestPrepending:
@@ -122,7 +136,8 @@ class TestPrepending:
 
 
 class TestSurfaceRecording:
-    """``prompt.submit`` stamps the window each message was typed into."""
+    """``prompt.submit`` stamps THIS turn's mode onto the turn (its queued envelope here), and
+    never onto the session: the session field a stale session used to carry is not written."""
 
     @pytest.fixture
     def busy_session(self):
@@ -138,19 +153,25 @@ class TestSurfaceRecording:
             "r1", {"session_id": "sid", "text": "what is this?", "queued": True, **params}
         )
 
-    def test_hud_submit_is_recorded(self, busy_session):
+    def _queued_mode(self, session):
+        return session.get("queued_prompt", {}).get("mode_v1") or {}
+
+    def test_hud_submit_is_recorded_on_the_turn(self, busy_session):
         self._submit(surface="hud")
 
-        assert busy_session["client_surface"] == "hud"
+        assert self._queued_mode(busy_session).get("surface") == "hud"
+        assert "client_surface" not in busy_session
 
-    def test_the_next_app_window_submit_clears_it(self, busy_session):
+    def test_the_next_app_window_submit_is_text(self, busy_session):
         """A stale 'hud' would tell the model the user is still floating."""
         self._submit(surface="hud")
+        busy_session["queued_prompt"].pop("queued_prompt", None)
+        busy_session.pop("queued_prompt", None)
         self._submit()
 
-        assert busy_session["client_surface"] == ""
+        assert self._queued_mode(busy_session) == {}
 
-    def test_an_unknown_surface_is_not_hud(self, busy_session):
+    def test_an_unknown_surface_is_text(self, busy_session):
         self._submit(surface="pet-overlay")
 
-        assert busy_session["client_surface"] == ""
+        assert self._queued_mode(busy_session) == {}

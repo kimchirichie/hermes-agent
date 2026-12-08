@@ -39,3 +39,4 @@ def test_unknown_engine_is_refused_rather_than_written(config_home):
 
     assert answer["error"]["code"] == 4002
     assert not config_home.exists()
+
