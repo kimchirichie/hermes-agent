@@ -173,3 +173,16 @@ def test_extract_json_blob_survives_trailing_prose_with_braces():
     raw = '```json\n{"title": "Fix login", "tags": ["auth"]}\n```\nDiagnostics: {tokens: 1200}'
     assert spec._extract_json_blob(raw) == {"title": "Fix login", "tags": ["auth"]}
     assert spec._extract_json_blob("nothing here {broken") is None
+
+
+def test_worker_context_renders_handoff_comment_without_type_error(kanban_home):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", body="spec")
+        kb.add_comment(conn, tid, "worker", "[handoff] Paused for gateway restart: " + "h" * 10_000)
+        whole = kb.build_worker_context(conn, tid)
+        capped = kb.build_worker_context(conn, tid, compact=True)
+    assert "## Handoff from the previous run" in whole
+    assert "Paused for gateway restart" in whole
+    assert "truncated" not in whole
+    assert "## Handoff from the previous run" in capped
+    assert f'kanban_show(task_id="{tid}") has the full text' in capped

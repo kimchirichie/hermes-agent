@@ -97,6 +97,12 @@ def _store_locked(keys: Iterable[str], now: float, duration: float) -> None:
     _leases[group] = (now + duration, duration)
 
 
+def _stamp_durable(session_id: Any, session_key: Any) -> None:
+    """Leave the restart-resume trail (``gateway.restart_voice``): leases are process-local and lapse."""
+    from gateway.restart_voice import stamp
+    stamp(session_id, session_key)
+
+
 def open_session(session_id: Any = "", session_key: Any = "", *, ttl: Optional[float] = None) -> int:
     """Mark the chat session as holding a live voice session now. Returns how many keys it leased.
 
@@ -111,6 +117,7 @@ def open_session(session_id: Any = "", session_key: Any = "", *, ttl: Optional[f
     with _lock:
         _prune_locked(now)
         _store_locked(keys, now, ttl if ttl is not None else ttl_seconds())
+    _stamp_durable(session_id, session_key)
     return len(keys)
 
 
@@ -130,6 +137,7 @@ def touch_session(session_id: Any = "", session_key: Any = "", *, ttl: Optional[
         existing = _overlapping_locked(keys)
         duration = _leases[existing[0]][1] if existing else (ttl if ttl is not None else ttl_seconds())
         _store_locked([*keys, *(key for group in existing for key in group)], now, duration)
+    _stamp_durable(session_id, session_key)
     return True
 
 
