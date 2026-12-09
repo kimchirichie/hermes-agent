@@ -1331,9 +1331,22 @@ reconnects when you next use it). While `orphan_end_grace_s` is unset, the
 legacy `dashboard.ws_orphan_reap_grace_s: 0` turns this off, and
 `dashboard.startup_orphan_sweep: false` turns off the after-restart end. A turn
 still running keeps running, and the session ends once it settles; one paused on
-an interrupted turn stays open until you Discard it. A viewer that reconnects
+an interrupted turn stays open until you Discard it, unless nobody is watching it
+(see below). A viewer that reconnects
 within the grace keeps the session open. Ending is non-destructive: the session
 stays resumable, and its next message reopens it on the same id.
+
+**A lost turn nobody can Discard.** A gateway restart that lands mid-turn fences
+that session's open admission `unknown`, and every later claim on the session
+refuses with `unknown_execution`: its whole queue pauses. When the lost turn
+belongs to a person and the session has no viewer (api_server, the relay, any
+headless surface), nobody is left to run `/discard`. After
+`sessions.orphan_unknown_grace_s` (default `300`; `0` never settles it), the
+gateway settles that turn `interrupted` — it is never replayed, the transcript
+gets a notice telling you to resend it, and the queue behind it drains. The
+sweep never settles a row this gateway itself stamped (it may still be running
+it), a row with a live worker over the session, or one whose viewer is attached;
+a viewer that attaches inside the window restarts the grace.
 
 ### Oversized-Transcript Guards
 
