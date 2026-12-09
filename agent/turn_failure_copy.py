@@ -71,6 +71,14 @@ AUTOMATION_INTERRUPTED_NOTICE = (
     "An automated delivery was interrupted and was not run again. Some "
     "actions may already have run; verify their effects."
 )
+# A person's turn a dead owner left ``unknown`` on a session nobody is watching (no viewer, no live
+# worker): the FIFO is paused behind it, and nobody is left to Discard it. It settles interrupted
+# after a bounded grace and is never re-run, so the person is told plainly to resend if they still
+# want it (gateway/session_orphaned_unknown).
+INTERRUPTED_TURN_NOTICE = (
+    "This message was interrupted before it ran and was not run again. Send it again if you still "
+    "want it carried out."
+)
 # Durable tail roles a failed turn leaves open: its accepted ``user`` row, or the ``tool`` row of a
 # call that ran before the failure. An ``assistant`` tail is already closed (a reply or a boundary).
 OPEN_TURN_TAIL_ROLES = frozenset({"user", "tool"})
@@ -95,6 +103,7 @@ def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     (exact notice text, so a real reply quoting it stays a reply); read-side only."""
     if role == "assistant" and isinstance(content, str) and content.strip() in (
         FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE, AUTOMATION_INTERRUPTED_NOTICE,
+        INTERRUPTED_TURN_NOTICE,
     ):
         return FAILED_TURN_DISPLAY_KIND
     return None

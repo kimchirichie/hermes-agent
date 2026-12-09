@@ -7,6 +7,8 @@ settles ``interrupted`` (never replayed), the transcript gets a notice, and the 
 Real ``SessionStore`` SQLite, two real owner epochs; no store monkeypatching.
 """
 import logging
+
+import hermes_bootstrap
 import queue
 from types import SimpleNamespace
 
