@@ -343,25 +343,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "daytona_image": DEFAULT_SANDBOX_IMAGE,
         "vercel_image": DEFAULT_VERCEL_IMAGE,  # vercel_sandbox backend only: a Vercel-managed or VCR image
         "vercel_runtime": "",  # deprecated by Vercel; a legacy runtime pin (node24 | node22 | python3.13) overrides vercel_image
-        # vercel_sandbox backend only: host path (absolute or relative to the profile home) to a bash
-        # script uploaded and run inside every fresh sandbox before the agent's first command.
-        # "" disables it. Credentials arrive as terminal.credential_files, never as arguments.
-        "vercel_setup_script": "",
-        "vercel_setup_timeout": 300,  # seconds; the setup script is killed and the task fails loudly
-        # vercel_sandbox backend only: lifetime of the snapshot Vercel keeps when a sandbox stops,
-        # as a <number><unit> duration (s m h d w y). Vercel allows 0 (never expire) or 1 day to
-        # 10 years, and its default is 30 days. Stopped ephemeral sandboxes crowded the project
-        # snapshot quota into an HTTP 402, so the default is the shortest value Vercel accepts.
-        # A persistent filesystem keeps the platform default, since the task restores its own
-        # snapshot later. "" leaves Vercel's default in place for ephemeral sandboxes too.
-        "vercel_snapshot_expiration": "1d",
-        # vercel_sandbox backend only: how long a sandbox may LIVE, as a <number><unit> duration
-        # (s m h d w y, 1 minute to 24 hours). This is not terminal.timeout (one command) and not
-        # idle-based: Vercel stops the box when the limit is reached, even mid-process, and Hermes
-        # then creates a fresh one — losing everything outside $HOME/.hermes. The platform default
-        # is 5 minutes, which cut off real turns, so 45m (the Hobby plan's session ceiling) is sent
-        # explicitly. "" sends no limit at all, i.e. the platform's 5 minutes.
-        "vercel_execution_time_limit": "45m",
         # Container limits (docker, modal, daytona, vercel_sandbox, container plugin backends; not local/ssh).
         "container_cpu": 1,
         "container_memory": 5120,       # MB (default 5GB)
