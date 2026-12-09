@@ -1597,6 +1597,10 @@ class GatewayStartupMixin:
         # written first would get a lower row id than them for good.
         with _log_suppressed(logging.WARNING, "Pending-message recovery failed: %s"):
             recover_gateway_pending(self)
+        # Ordered restart: settle what the stop left ``unknown`` and mark the overnight voice sessions,
+        # so the ONE scheduling pass below resumes them (agent.restart_ordered; a no-op otherwise).
+        from gateway.restart_resume import resume_ordered_sessions
+        resume_ordered_sessions(self)
         # Auto-resume restart-interrupted sessions (ledger-answered ones were cleared above); a failed
         # auto-resume stays visible on the next user message.
         self._schedule_resume_pending_sessions()

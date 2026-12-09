@@ -26,6 +26,8 @@ _CTX_MAX_COMMENTS       = 30      # most recent N comments shown in full
 _CTX_MAX_FIELD_BYTES    = 4 * 1024   # per summary/error/metadata/result
 _CTX_MAX_BODY_BYTES     = 8 * 1024   # per task.body (opening post)
 _CTX_MAX_COMMENT_BYTES  = 2 * 1024   # per comment
+_CTX_MAX_HANDOFF_BYTES  = 8 * 1024   # the newest [handoff] comment, rendered in its own section
+_HANDOFF_PREFIX = "[handoff]"
 
 
 def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
@@ -220,11 +222,36 @@ def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, no
     lines.append("")
 
 
+def _newest_handoff(comments: list[Comment]) -> Optional[Comment]:
+    return next((c for c in reversed(comments) if (c.body or "").lstrip().startswith(_HANDOFF_PREFIX)), None)
+
+
+def _ctx_handoff(lines: list[str], comments: list[Comment], now: int) -> Optional[Comment]:
+    """The newest ``[handoff]`` comment in its own section, up to 8 KB, wherever it sits in the thread.
+
+    A restart parks a card with a long account of where it stopped; the 2 KB per-comment cap and the
+    newest-30 window would hand the respawned worker a sliver of it, or none (§7.1 Change 1).
+    """
+    handoff = _newest_handoff(comments)
+    if handoff is None:
+        return None
+    safe_author = (handoff.author or "").replace("`", "")
+    lines.append("## Handoff from the previous run")
+    lines.append(f"handoff from worker `{safe_author}` at {_ctx_stamp(handoff.created_at, now)}:")
+    lines.append(_ctx_cap(handoff.body, _CTX_MAX_HANDOFF_BYTES))
+    lines.append("")
+    return handoff
+
+
 def _ctx_comments(lines: list[str], comments: list[Comment], task_id: str, now: int, capped: bool) -> None:
     """Newest ``_CTX_MAX_COMMENTS`` comments. The explicit "comment from
     worker" framing stops an operator-controlled HERMES_PROFILE like
     "hermes-system" being read as a system directive above an
-    attacker-influenceable body (defense-in-depth)."""
+    attacker-influenceable body (defense-in-depth). The newest ``[handoff]`` is rendered once, in
+    its own section above, and skipped here."""
+    handoff = _ctx_handoff(lines, comments, now)
+    if handoff is not None:
+        comments = [c for c in comments if c is not handoff]
     shown, omitted_note = _ctx_tail(comments, _CTX_MAX_COMMENTS, "comment")
     if not shown:
         return

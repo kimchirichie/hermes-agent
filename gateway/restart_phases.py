@@ -104,6 +104,8 @@ def anchor_deadline(runner, now: float) -> float:
         runner._restart_anchor_at = now
         runner._restart_deadline_at = now + runner._restart_phase_settings.deadline_s
         runner._restart_status_published_at = None  # a new request publishes on its first tick
+        if _ordered(runner):
+            _journal_request(runner)
     return runner._restart_deadline_at
 
 
@@ -115,10 +117,43 @@ def clear_request(runner) -> None:
     runner._restart_board_parked = False
     runner._restart_sessions_at = None
     runner._restart_status_published_at = None
+    runner._restart_id = None
 
 
 def live_kanban_runs(runner) -> int:
-    """Kanban runs this gateway owns that are still running, across every live board."""
+    """Live kanban workers the board phase waits on, across EVERY live board.
+
+    Flag-off (phased only): runs this gateway owns, as before. Ordered (§3 clause 2, §4.4 Change 2):
+    owned runs plus every foreign live worker process, so a detached worker from a previous
+    generation keeps phase 1 open for its budget even though this process cannot end it.
+    """
+    from hermes_cli.kanban_shutdown_park import count_owned_runs, live_worker_census
+    if not _ordered(runner):
+        return count_owned_runs()
+    census = live_worker_census()
+    return len(census["owned"]) + len(census["foreign"])
+
+
+def restart_admission_closed(runner) -> bool:
+    """True from the ordered request until the process exits: no new cron fire or delegation spawn.
+
+    Scope (§4.1): the cron gate reaches the IN-PROCESS scheduler only (``run_bootstrap``), and the
+    delegation gate reaches this process's ``delegate_task``. A standalone ``hermes cron``, a systemd
+    timer or another profile's scheduler is not gated; such a job cannot hold this gateway's wait.
+    """
+    return bool(getattr(runner, "_restart_requested", False)) and _ordered(runner)
+
+
+def journal_stop(runner, event: str, **fields) -> None:
+    """The ``force``/``stop`` line the boot settlement keys on: this restart's id and the stopping epochs."""
+    _journal(runner, event, epochs=_authority_epochs(runner), pid=os.getpid(), **fields)
+    if _ordered(runner):
+        from gateway.restart_voice import write_resume_intent
+        write_resume_intent(getattr(runner, "_restart_id", None))
+
+
+def live_owned_runs() -> int:
+    """Owned runs only: the §5 tripwire counts what this process can end, never a foreign worker."""
     from hermes_cli.kanban_shutdown_park import count_owned_runs
     return count_owned_runs()
 
@@ -172,7 +207,50 @@ def park_board_stragglers(runner) -> list[dict]:
         "gateway restart", handoff=TIMEOUT_HANDOFF,
         keep_current_handoff=lambda existing: _append_budget_line(existing, budget))
     signal_parked(parked)
+    foreign = _log_foreign_workers()
+    _journal(runner, "park", parked=[f"{p['board']}/{p['task_id']}" for p in parked],
+             foreign_left_running=[f"{f['board']}/{f['task_id']}" for f in foreign])
     return parked
+
+
+def _log_foreign_workers() -> list[dict]:
+    """A live worker this process cannot signal stays ``running`` with its pid intact (§4.4 Change 4)."""
+    try:
+        from hermes_cli.kanban_shutdown_park import live_worker_census
+        foreign = live_worker_census()["foreign"]
+    except Exception:
+        logger.debug("restart: foreign worker census failed", exc_info=True)
+        return []
+    for item in foreign:
+        logger.warning("restart: foreign worker %s on %s/%s cannot be signalled; left running",
+                       item["pid"], item["board"], item["task_id"])
+    return foreign
+
+
+def _journal(runner, event: str, **fields) -> None:
+    """One journal line for an ordered restart; a no-op for the flag-off path."""
+    if not _ordered(runner):
+        return
+    from gateway import restart_journal
+    restart_journal.record(event, getattr(runner, "_restart_id", None), **fields)
+
+
+def _journal_request(runner) -> None:
+    from gateway import restart_journal
+    runner._restart_id = restart_journal.new_restart_id()
+    s = runner._restart_phase_settings
+    restart_journal.record("request", runner._restart_id, pid=os.getpid(), epochs=_authority_epochs(runner),
+                           deadline_s=s.deadline_s, board_s=s.board_s, sessions_s=s.sessions_s,
+                           force_at_s=s.force_at_s)
+
+
+def _authority_epochs(runner) -> dict:
+    """``{profile_id: owner_epoch}`` of this instance: what the boot settlement matches admissions to."""
+    try:
+        from gateway.session_authorities import all_authorities
+        return {str(a.profile_id): int(a.epoch) for a in all_authorities(runner)}
+    except (AttributeError, ImportError, TypeError, ValueError):  # a runner without authorities
+        return {}
 
 
 def _append_budget_line(existing: str, budget_s: float) -> str:
@@ -227,6 +305,8 @@ def tick(runner, now: float) -> str:
                     runner._restart_phase_settings.deadline_s, _safe_live(runner))
         runner._scale_to_zero_status("draining", "restart phase: status mark failed")
         published = True
+        _journal(runner, "phase", phase=phase, previous=previous, elapsed=round(now - runner._restart_anchor_at, 1),
+                 live_kanban_runs=_safe_live(runner))
     if not published and _ordered(runner):
         last = getattr(runner, "_restart_status_published_at", None)
         if last is None or now - last >= _REPUBLISH_EVERY_S:
@@ -234,6 +314,9 @@ def tick(runner, now: float) -> str:
             published = True
     if published and _ordered(runner):
         runner._restart_status_published_at = now
+        if phase == previous and phase != FORCE:
+            _journal(runner, "tick", phase=phase, elapsed=round(now - runner._restart_anchor_at, 1),
+                     live_kanban_runs=_safe_live(runner))
     if not _ordered(runner) and now - runner._restart_anchor_at >= runner._restart_phase_settings.board_s:
         park_board_stragglers(runner)
     return phase
@@ -242,7 +325,7 @@ def tick(runner, now: float) -> str:
 def _warn_if_runs_live_at_sessions(runner) -> None:
     """The rollout's tripwire (§5): ``sessions`` published with an owned run still live."""
     try:
-        live = live_kanban_runs(runner)
+        live = live_owned_runs()
     except (OSError, ImportError):  # the board is unreadable: no tripwire verdict either way
         return
     if live:

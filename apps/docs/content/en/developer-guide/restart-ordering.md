@@ -5,10 +5,10 @@ description: "Plan: board-first, bounded, auto-resuming gateway restart — phas
 
 # Ordered graceful restart — implementation plan (rev 3)
 
-> **STATUS: PLAN, NOT SHIPPED BEHAVIOUR.** This page describes work to be done. The only part of it
-> that exists in `main-rick` today is the phased restart behind `agent.restart_phased`
-> (`aa3e4f5d98`); every "Change" below is a proposal. Nothing here was enabled, restarted or
-> measured against a live gateway as part of writing it.
+> **STATUS: STEPS 1-3 IMPLEMENTED BEHIND `agent.restart_ordered` (default false).** Step 1
+> (reachability, `e85ef0f514`) and steps 2 and 3 (admission closure, the drain journal, resume) are in
+> `main-rick`. Nothing below was measured on a live restart until the §11 rollout rows are filled in
+> (see "Rollout log" at the end of §11). Flag off is today's phased path, byte for byte.
 >
 > **Audience:** gateway/agent maintainers
 > **Sources:** `gateway/restart_phases.py`, `gateway/restart_when_idle.py`, `gateway/run_shutdown.py`,
@@ -828,6 +828,41 @@ admission is settled only against a line with that id.
    new way to *prevent* a stop.
 
 No gateway restart is performed by this card. Rollout steps 2–4 belong to whoever owns the host.
+
+### Implementation notes for steps 2 and 3 (what the code does where the plan left room)
+
+* **Journal** (`gateway/restart_journal.py`): `state/restart_journal.jsonl`, rotate at 1 MB keep one
+  predecessor (`.1`), so two files. Events: `request` (mints `restart_id`, records the budgets),
+  `phase`, `tick` (once per second while ordered), `park` (parked and foreign-left-running ids),
+  `force`/`stop` (repeat `restart_id`, carry `{profile: owner_epoch}` of the stopping instance),
+  `boot-resume`. Ids and counts only.
+* **Admission** (`gateway/restart_phases.restart_admission_closed`): true from an ordered request
+  until exit. Wired into the in-process cron `can_dispatch` (`gateway/run_bootstrap.py`) and
+  `delegate_task` spawn (`agent/subagents/spawn.py`, refused while the published record is honoured;
+  `list/steer/stop/continue` are control actions and pass). A cron under a separate provider is not gated.
+* **Counting** (`hermes_cli/kanban_shutdown_park.live_worker_census`): every live board, every
+  `running` card whose worker passes `_worker_alive`, split owned/foreign. Phase 1 waits on both;
+  parking and the §5 tripwire use owned only. A foreign card stays `running`, is logged, and appears
+  in the `park` journal line.
+* **Settlement** (`gateway/restart_resume.settle_unknown_admissions`): an `unknown` admission settles
+  only when its `owner_epoch` equals the epoch journalled for that profile in a `force`/`stop` line of
+  the newest restart, and that line is inside the auto-continue freshness window. Otherwise it stays
+  `unknown` for a human.
+* **Voice** (`gateway/restart_voice.py`): `voice_last_session.json` is stamped by
+  `active_voice.open_session`/`touch_session`, at most once a minute per profile. At the stop the
+  intent file is written (max 4, age bound `restart_voice_intent_max_age`, pid is the stopper or dead).
+  Boot claims it (read and delete), marks `resume_pending`, and the one existing
+  `_schedule_resume_pending_sessions` pass schedules the single turn; a second boot finds no intent
+  and the journal already holds `boot-resume` for that `restart_id`.
+* **Handoff** (`hermes_cli/kanban_db_context.py`): the newest `[handoff]` renders in its own section
+  up to 8 KB wherever it sits in the thread; other comments keep 2 KB. Boot repairs a park whose
+  comment failed by writing `FORCE_HANDOFF` (`gateway/restart_resume.repair_handoff_missing`); the
+  self-check counts only what the repair could not write.
+* **Step 4 (hard deadline)**: unchanged from step 1 and verified, not added. At `force_at_s` (555 s)
+  `_await_idle_phased` returns False and `force_stop_budgets` zeroes the drain budgets; `stop()` then
+  runs `_stop_park_kanban_runs` (parks every still-running owned card with `FORCE_HANDOFF` BEFORE the
+  tool-subprocess sweep kills its worker, so no card is charged a crash) and
+  `_stop_interrupt_remaining_work`. Chat turns are marked `resume_pending` by the same stop.
 
 ## 12. Gap ledger — every finding, and where it is answered
 

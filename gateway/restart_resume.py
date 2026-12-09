@@ -4,8 +4,10 @@ Runs after every boot when ``agent.restart_phased`` is on, once the new gateway 
 the kanban dispatcher opens (``_start_spawn_background_watchers``).
 
 * Cards and chat sessions: ``hermes_cli.boot_recovery.run`` (C1), called once, in a thread.
-* Local voice sessions are deliberately untouched: no marker at stop, no settle or continuation at
-  boot. A lost voice turn behaves exactly as it did before this feature.
+* Local voice sessions are untouched with ``agent.restart_ordered`` off: no marker at stop, no settle
+  or continuation at boot. With it on (``resume_ordered_sessions``) a lost turn on a session this
+  restart stopped is settled and exactly one resume turn is scheduled; an idle overnight voice
+  session is resumed from its durable record (``gateway.restart_voice``).
 * Cron: jobs whose last run died to the shutdown are refired, staggered, capped, once. Capacity
   failures are never refired.
 """
@@ -15,6 +17,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -127,6 +130,156 @@ def count_handoff_missing(since: int) -> int:
     return total
 
 
+def _ordered(runner) -> bool:
+    return bool(getattr(getattr(runner, "_restart_phase_settings", None), "ordered", False))
+
+
+def repair_handoff_missing(since: int) -> tuple[int, int]:
+    """Write the code-built handoff for every park whose comment failed (§7.1 Change 2).
+
+    Returns ``(repaired, still_missing)``. A park is repaired once: a ``[handoff]`` comment on the
+    card newer than the park means it already carries an account of where it stopped.
+    """
+    from gateway.restart_phases import FORCE_HANDOFF
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.boot_recovery import _open_ro, _open_rw, discover_boards
+    repaired = still_missing = 0
+    for _slug, path in discover_boards("all"):
+        try:
+            ro = _open_ro(path)
+            try:
+                missing = [(r[0], int(r[1])) for r in ro.execute(
+                    "SELECT task_id, created_at, payload FROM task_events WHERE kind='interrupted' AND created_at >= ?",
+                    (since,)) if '"handoff_missing": true' in str(r[2]).lower() or '"handoff_missing":true' in str(r[2]).lower()]
+            finally:
+                ro.close()
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("handoff repair: board %s unreadable (%s)", path, exc)
+            continue
+        if not missing:
+            continue
+        try:
+            rw = _open_rw(path)
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("handoff repair: board %s not writable (%s)", path, exc)
+            still_missing += len(missing)
+            continue
+        try:
+            for task_id, parked_at in missing:
+                try:
+                    if rw.execute("SELECT 1 FROM task_comments WHERE task_id=? AND created_at>=? AND body LIKE '[handoff]%' LIMIT 1",
+                                  (task_id, parked_at)).fetchone():
+                        continue
+                    kb.add_comment(rw, task_id, author="gateway", body=f"[handoff] {FORCE_HANDOFF}")
+                    repaired += 1
+                except (OSError, sqlite3.Error, ValueError) as exc:
+                    logger.warning("handoff repair for %s failed: %s", task_id, exc)
+                    still_missing += 1
+        finally:
+            rw.close()
+    return repaired, still_missing
+
+
+def settle_unknown_admissions(runner, restart: dict, now: float) -> list[dict]:
+    """Settle ``unknown`` admissions the stop of THIS restart left behind (§7.2).
+
+    Settled only when the row's ``owner_epoch`` is the epoch the stopping instance journalled for
+    that profile in a ``force``/``stop`` line of this ``restart_id`` and that line is inside the
+    auto-continue freshness window. The admission settles ``interrupted`` (never replayed; a
+    transcript notice commits with it) and its session is marked ``resume_pending`` so the normal
+    boot path schedules ONE turn. Anything else stays ``unknown`` for a human.
+    """
+    from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
+    from gateway.session_authorities import all_authorities
+    from gateway.session_authority import admission_row
+    from persistence.core.errors import AuthorityRefusal
+
+    window = _freshness_window()
+    stopped: dict[str, set[int]] = {}
+    for stop in restart.get("stops", []):
+        if window > 0 and now - float(stop.get("t") or 0) > window:
+            continue
+        for profile, epoch in (stop.get("epochs") or {}).items():
+            stopped.setdefault(str(profile), set()).add(int(epoch))
+    settled: list[dict] = []
+    for authority in all_authorities(runner):
+        epochs = stopped.get(str(authority.profile_id))
+        if not epochs:
+            continue
+        store = authority.persistence
+        for row in map(admission_row, store.admissions.list_unknown()):
+            if row.get("owner_epoch") not in epochs:
+                continue
+            try:
+                store.admissions.resolve_unknown(epoch=authority.epoch, admission_id=row["admission_id"],
+                                                 generation=row["generation"], notice=AUTOMATION_INTERRUPTED_NOTICE)
+            except AuthorityRefusal as exc:
+                logger.warning("restart settlement: admission %s left unknown: %s", row["admission_id"], exc.reason)
+                continue
+            entry = runner.session_store.lookup_by_session_id(row["target_session_id"])
+            if entry is not None:
+                runner.session_store.mark_resume_pending(entry.session_key, "restart_interrupted")
+            settled.append({"profile": str(authority.profile_id), "session_id": row["target_session_id"],
+                            "admission_id": row["admission_id"]})
+    return settled
+
+
+def resume_voice_sessions(runner, restart_id: Optional[str]) -> int:
+    """Mark the stop-time voice intent's sessions ``resume_pending`` (§7.3 Change 3).
+
+    The intent is claimed (read and deleted) in one step, so a boot loop cannot stack turns; the
+    existing ``_schedule_resume_pending_sessions`` then runs exactly one synthesized turn per marked
+    session and the turn runner prepends the reason-aware recovery note. An intent that names another
+    ``restart_id`` is dropped without resuming.
+    """
+    from gateway import restart_voice
+    marked = 0
+    for intent in restart_voice.claim_intents():
+        if restart_id is None or intent.get("restart_id") != restart_id:
+            continue
+        key = intent.get("session_key") or ""
+        if not key:
+            entry = runner.session_store.lookup_by_session_id(intent.get("session_id") or "")
+            key = entry.session_key if entry is not None else ""
+        if key and runner.session_store.mark_resume_pending(key, "restart_interrupted"):
+            marked += 1
+    return marked
+
+
+def _freshness_window() -> float:
+    try:
+        from gateway.session_lifecycle import auto_continue_freshness_window
+        return float(auto_continue_freshness_window())
+    except (ImportError, OSError, TypeError, ValueError):
+        return 3600.0
+
+
+def resume_ordered_sessions(runner, now: Optional[float] = None) -> dict[str, Any]:
+    """Boot step under ``agent.restart_ordered``: settle, mark voice sessions, journal ``boot-resume``.
+
+    Runs BEFORE ``_schedule_resume_pending_sessions`` so the one scheduling pass that already exists
+    picks up every session this adds. A restart already journalled ``boot-resume`` is not resumed
+    again. Never raises.
+    """
+    from gateway import restart_journal
+    out: dict[str, Any] = {"settled": 0, "voice": 0, "restart_id": None}
+    if not _ordered(runner):
+        return out
+    clock = time.time() if now is None else now
+    try:
+        restart = restart_journal.last_restart(clock, lookback_s=max(3600.0, _freshness_window()))
+        if restart is None or restart["resumed"] or not restart["stops"]:
+            return out
+        out["restart_id"] = restart["restart_id"]
+        out["settled"] = len(settle_unknown_admissions(runner, restart, clock))
+        out["voice"] = resume_voice_sessions(runner, restart["restart_id"])
+        restart_journal.record("boot-resume", restart["restart_id"], settled=out["settled"], voice=out["voice"],
+                               pid=os.getpid())
+    except Exception:
+        logger.exception("ordered restart resume failed; sessions stay resume-pending for the next message")
+    return out
+
+
 def self_check_line(result: dict[str, Any], cron_fired: int, handoff_missing: int,
                     guard: str) -> str:
     c = result["cards"]
@@ -164,7 +317,12 @@ async def run_phased_boot_recovery(runner) -> str:
         root = get_default_hermes_root()
         plan = refire_cron_casualties(result["cron_casualties"], root=root)
         fired = await fire_first_then_stagger(plan, root)
-        handoff_missing = await asyncio.to_thread(count_handoff_missing, since)
+        if _ordered(runner):
+            repaired, handoff_missing = await asyncio.to_thread(repair_handoff_missing, since)
+            if repaired:
+                logger.info("boot-recovery: repaired %d handoff(s) that failed at park", repaired)
+        else:
+            handoff_missing = await asyncio.to_thread(count_handoff_missing, since)
         guard = "tripped" if getattr(runner, "_restart_loop_guard_tripped", False) else "ok"
         line = self_check_line(result, fired, handoff_missing, guard)
         bad = failures(result, handoff_missing, guard, plan)

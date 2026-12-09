@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger("gateway.kanban_shutdown_park")
@@ -223,6 +224,40 @@ def count_owned_runs(owner_pid: Optional[int] = None, boards: Optional[list[str]
                 except Exception:
                     pass
     return total
+
+
+def live_worker_census(boards: Optional[list[str]] = None, owner_pid: Optional[int] = None) -> dict[str, list[dict]]:
+    """Every ``running`` card with a LIVE worker process on every live board, split by who can end it.
+
+    ``owned`` are workers this process may park and signal; ``foreign`` belong to another process
+    (a previous gateway generation's detached worker): counted so phase 1 sees them, never parked,
+    because parking clears ``worker_pid`` and the dispatcher would respawn a second worker beside the
+    live one (§4.4 Change 4). Never raises; an unreadable board is skipped.
+    """
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_db_dispatch import _worker_alive
+
+    me = int(owner_pid or os.getpid())
+    census: dict[str, list[dict]] = {"owned": [], "foreign": []}
+    for slug in boards or _board_slugs():
+        conn = None
+        try:
+            conn = kbc.connect(board=slug)
+            rows = conn.execute(
+                "SELECT id, worker_pid, worker_started_at, current_run_id FROM tasks "
+                "WHERE status = 'running' AND worker_pid IS NOT NULL"
+            ).fetchall()
+            for row in rows:
+                if not _worker_alive(int(row["worker_pid"]), row["worker_started_at"]):
+                    continue
+                bucket = "owned" if _owned_by_this_process(conn, row, me) else "foreign"
+                census[bucket].append({"board": slug, "task_id": row["id"], "pid": int(row["worker_pid"])})
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            logger.warning("kanban park: board %s not counted (%s)", slug, exc)
+        finally:
+            if conn is not None:
+                conn.close()
+    return census
 
 
 def signal_parked(parked: list[dict]) -> None:
