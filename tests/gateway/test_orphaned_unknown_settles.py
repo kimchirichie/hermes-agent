@@ -107,6 +107,16 @@ async def _drain(authority):
     await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain finished')
 
 
+async def _wait_out(seconds):
+    """Poll the loop until *seconds* of wall clock have passed, so every armed grace window has
+    had its chance to fire. A poll loop under a deadline, not a fixed sleep (HX013): the point is
+    to prove nothing happened while the window elapsed."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    await async_wait_until(lambda: loop.time() >= deadline, timeout=seconds * 4,
+                           what='the grace windows to pass')
+
+
 @pytest.mark.asyncio
 async def test_fenced_unknown_with_no_viewer_settles_and_the_queued_successor_runs(tmp_path, monkeypatch):
     executed = []
@@ -132,7 +142,7 @@ async def test_a_live_subscriber_inside_the_grace_keeps_it_paused(tmp_path, monk
     live.subscribers['viewer'] = object()
     try:
         # Several grace windows pass with a viewer attached: the person can still Discard it.
-        await asyncio.sleep(GRACE * 6)  # several grace windows pass
+        await _wait_out(GRACE * 6)  # several grace windows pass
         assert _statuses(db)[head_id] == ('unknown', None)
         assert _statuses(db)[follower_id] == ('queued', None)
         assert executed == []
@@ -164,7 +174,7 @@ async def test_an_unknown_owned_by_the_current_epoch_never_settles(tmp_path, mon
                                           generation=claimed.generation) == 'unknown'
         from gateway.session_orphaned_unknown import arm_orphaned_unknown_sweep_async
         await arm_orphaned_unknown_sweep_async(authority, 's')
-        await asyncio.sleep(GRACE * 6)  # several grace windows pass
+        await _wait_out(GRACE * 6)  # several grace windows pass
         # This owner stamped the row: it may still be running it, so the sweep must leave it alone.
         assert _statuses(db)[head.admission_id] == ('unknown', None)
         assert _statuses(db)[follower.admission_id] == ('queued', None)
@@ -185,7 +195,7 @@ async def test_a_live_worker_keeps_it_paused_until_it_finishes(tmp_path, monkeyp
         "INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
         "VALUES('worker-live','s','compute',?,1,'registered','digest')", (authority.epoch,)))
     try:
-        await asyncio.sleep(GRACE * 6)  # several grace windows pass
+        await _wait_out(GRACE * 6)  # several grace windows pass
         assert _statuses(db)[head_id] == ('unknown', None)
         assert _statuses(db)[follower_id] == ('queued', None)
         # The worker finishes: re-arm, and the row settles on the next window.
