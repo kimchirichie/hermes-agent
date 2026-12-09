@@ -278,11 +278,15 @@ async def _await_idle_phased(runner) -> bool:
                 logger.warning("Restart deadline: stopping now (+%.1fs of %.0fs) and interrupting: %s",
                                now - started, runner._restart_phase_settings.deadline_s,
                                _log_view(runner._describe_active_work()))
+                restart_phases.journal_stop(runner, "force", elapsed=round(now - started, 1),
+                                            live_kanban_runs=restart_phases._safe_live(runner),
+                                            units=len(runner._describe_active_work() or []))
                 stopping = True
                 return False
             if _idle(runner):
                 logger.info("Restart wait complete after %.1fs in phase %s: gateway idle; restarting",
                             now - started, phase)
+                restart_phases.journal_stop(runner, "stop", elapsed=round(now - started, 1), phase=phase)
                 stopping = True
                 return True
             try:
@@ -290,6 +294,7 @@ async def _await_idle_phased(runner) -> bool:
             except TimeoutError:
                 continue
             logger.warning("Forced restart: stopping now and interrupting: %s", _log_view(runner._describe_active_work()))
+            restart_phases.journal_stop(runner, "force", elapsed=round(loop.time() - started, 1), explicit=True)
             stopping = True
             return False
     finally:

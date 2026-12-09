@@ -46,6 +46,7 @@ def board(monkeypatch):
     """Phase-1 side effects recorded in order, so the park/publish ordering can be asserted."""
     state = SimpleNamespace(live=0, order=[], parks=0)
     monkeypatch.setattr(rp, "live_kanban_runs", lambda _r: state.live)
+    monkeypatch.setattr(rp, "live_owned_runs", lambda: state.live)
 
     def _park(_r):
         state.order.append("park")

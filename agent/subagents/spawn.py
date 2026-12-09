@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from utils import is_truthy_value
+from agent.restart_soft_stop import restart_record
 
 logger = logging.getLogger(__name__)
 
@@ -650,6 +651,12 @@ def delegate_task(
         return tool_error(
             "Delegation spawning is paused. Clear the pause via the TUI "
             "(`p` in /agents) or the `delegation.pause` RPC before retrying."
+        )
+
+    if restart_record().honoured:
+        return tool_error(
+            "A gateway restart is in progress: no new delegations are admitted until it is back. "
+            "list/steer/stop/continue still work; retry the spawn after the restart."
         )
 
     top_role = _normalize_role(role)
