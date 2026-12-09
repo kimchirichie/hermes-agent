@@ -550,6 +550,10 @@ under the ordered path (they are not part of `decide_phase`), and at force:
 
 ## 7. Phase 4 — resume, for all three kinds of work
 
+> **Shipped in step 3** (`agent.restart_ordered`, default off) — see §13. The three changes below
+> are implemented and pinned by `tests/hermes_cli/test_kanban_db_context.py` and
+> `tests/gateway/test_restart_resume.py`; nothing here runs with the flag off.
+
 ### 7.1 Parked cards
 
 Existing machinery is sound: `park_run` sets run `interrupted`, card `ready`/`review`, no retry
@@ -893,7 +897,26 @@ Four PR-sized steps, each independently testable and each flag-gated:
    `gateway/restart_journal.py`, and the §6.3 refire rule (`CRON_SHUTDOWN_NARROW_RE` plus the
    delivery-evidence check in `refire_cron_casualties(ordered=True)`).
 3. **Resume** — handoff rendering + repair, unknown-admission settlement (against `restart_id`),
-   durable voice record + boot turn. (§7)
+   durable voice record + boot turn. (§7) **Shipped in step 3** on `agent.restart_ordered`:
+   `hermes_cli/kanban_db_context.py` lifts the newest `[handoff]` into its own 8 KB section outside
+   the newest-30 window (`_ctx_comments`; the 2 KB cap stays for every other comment);
+   `gateway/restart_resume.py::repair_handoff_missing` writes `FORCE_HANDOFF` for a park whose
+   comment failed before `count_handoff_missing` counts it (ordered boot only; flag off still only
+   reports); `unknown_admission_eligible` / `settle_unknown_admissions` settle a row only when its
+   `owner_epoch` is the epoch the stopping process recorded on the journal's `force` line for THIS
+   `restart_id` and that line is inside the auto-continue freshness window (`restart_phases.park_at_stop`
+   now stamps `epoch=` on the force line; the phase tick's epoch-less `force` line is skipped, since
+   only the stop's line can settle a row); `gateway/active_voice.py` adds the durable
+   `state/voice_last_session.json` record stamped by `open_session`/`touch_session` (throttled per
+   profile), `write_resume_intent` captures it at the stop inside `agent.restart_voice_intent_max_age`
+   (43 200 s), and `settle_resume_intent` marks `resume_pending` + schedules exactly one synthesized
+   turn per intent entry through the same guards the canonical auto-resume applies (owner
+   authorization, no running slot, no tripped restart-loop breaker), then deletes the entry
+   (idempotent by `restart_id`). The audio endpoint's
+   `POST /api/audio/voice-live/session` re-calls `_schedule_resume_pending_sessions` scoped to the
+   LOCAL platform when a voice client reconnects, so a turn scheduled in text mode is spoken once
+   the microphone is back.
+   Both settlements run in `run_phased_boot_recovery` after adapters are up and before dispatch opens.
 4. **Default flip + docs** — `restart_ordered` default true, policy-doc correction in
    `ricks-policies`, after three measured restarts. (§8, §11)
 

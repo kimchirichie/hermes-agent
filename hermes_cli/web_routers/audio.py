@@ -192,7 +192,8 @@ async def get_voice_live_status(profile: Optional[str] = None):
 
 
 @router.post("/api/audio/voice-live/session")
-async def create_voice_live_session(payload: VoiceLiveSessionRequest, profile: Optional[str] = None):
+async def create_voice_live_session(payload: VoiceLiveSessionRequest, request: Request,
+                                    profile: Optional[str] = None):
     """Exchange the renderer's WebRTC SDP offer for a GPT-Live session answer.
 
     The project API key stays on this host; the renderer only receives the session id and the
@@ -220,6 +221,16 @@ async def create_voice_live_session(payload: VoiceLiveSessionRequest, profile: O
     if not open_session(payload.session_id, payload.session_key) and payload.voice_active:
         _log.debug("voice-live session created without a chat session id: the lease opens on the "
                    "first voice-live turn")
+    # §7.3: a voice session resumed at boot scheduled its turn in text mode (the microphone was
+    # gone). Once the client reconnects, the still-pending turn is spoken instead of waiting for a
+    # new message. Scoped to the LOCAL platform (this endpoint only ever serves local voice
+    # sessions), and a no-op when nothing is pending or the turn is already in flight.
+    runner = getattr(request.app.state, "gateway_runner", None)
+    if runner is not None:
+        from gateway.config import Platform
+
+        with contextlib.suppress(Exception):
+            runner._schedule_resume_pending_sessions(platform=Platform.LOCAL)
     return {"ok": True, **result}
 
 

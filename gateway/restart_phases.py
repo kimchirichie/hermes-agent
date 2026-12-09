@@ -337,6 +337,30 @@ def _journal():
         return None
 
 
+def _launch_epoch(runner) -> Optional[int]:
+    """The runtime epoch of the launch profile's authority — the epoch this process stamped rows with.
+
+    §7.2 settles an ``unknown`` admission only when its ``owner_epoch`` is the epoch of the instance
+    that stopped, and this is the one durable place the stopping process can record that value: the
+    ``force`` journal line it writes before its park.
+    """
+    for attr in ("session_authority", "session_authority_launch"):
+        authority = getattr(runner, attr, None)
+        epoch = getattr(authority, "epoch", None)
+        if epoch is not None:
+            return int(epoch)
+    try:
+        from gateway.session_authorities import all_authorities
+
+        for authority in all_authorities(runner):
+            epoch = getattr(authority, "epoch", None)
+            if epoch is not None:
+                return int(epoch)
+    except Exception:
+        logger.debug("restart: launch epoch read failed", exc_info=True)
+    return None
+
+
 def park_at_stop(runner, reason: str) -> list[dict]:
     """The shutdown's kanban park for a phased restart, shared by ``run_shutdown``.
 
@@ -347,14 +371,20 @@ def park_at_stop(runner, reason: str) -> list[dict]:
     dies mid-park still leaves the artifact §7.2 settles against), then ``park_all_running`` — the
     same §4.4 Change 4 rule the board budget uses, so a card whose live worker this process cannot
     signal is logged and left ``running`` rather than parked into a respawn beside it.
+
+    The stop also writes the voice resume intent (§7.3 Change 2) from the durable last-voice-session
+    records, before adapters tear down: an idle overnight session has no lease and no turn in
+    flight, so this is the only place its intent can be captured.
     """
     from hermes_cli.kanban_shutdown_park import park_owned_runs_best_effort
     if not _ordered(runner):
         return park_owned_runs_best_effort(reason, handoff=FORCE_HANDOFF)
+    restart_id = getattr(runner, "_restart_restart_id", None)
     journal = _journal()
     if journal is not None:
-        journal.write("force", getattr(runner, "_restart_restart_id", None), reason=reason,
-                      phase=getattr(runner, "_restart_phase", None))
+        journal.write("force", restart_id, reason=reason,
+                      phase=getattr(runner, "_restart_phase", None), epoch=_launch_epoch(runner))
+    _write_voice_intent(restart_id)
     from hermes_cli.kanban_shutdown_park import park_all_running, signal_parked
     try:
         result = park_all_running(reason, handoff=FORCE_HANDOFF)
@@ -363,6 +393,16 @@ def park_at_stop(runner, reason: str) -> list[dict]:
         return []
     signal_parked(result["parked"])
     return result["parked"]
+
+
+def _write_voice_intent(restart_id: Optional[str]) -> None:
+    """§7.3 Change 2: capture the overnight voice session's intent at the stop; never raises."""
+    try:
+        from gateway import restart_resume
+
+        restart_resume.write_resume_intent(restart_id)
+    except Exception:
+        logger.warning("restart: voice resume intent write failed", exc_info=True)
 
 
 def _foreign_hold(runner, now: float) -> dict:

@@ -32,12 +32,17 @@ so a text turn stays text even while the speaker is open.
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from gateway.session_surface import TurnMode, turn_mode
+
+logger = logging.getLogger(__name__)
 
 # A voice connection that has sent nothing (no session open, no voice turn, no close) for this
 # long is gone: the client crashed or lost the network and no close will ever arrive. 15 minutes
@@ -111,6 +116,9 @@ def open_session(session_id: Any = "", session_key: Any = "", *, ttl: Optional[f
     with _lock:
         _prune_locked(now)
         _store_locked(keys, now, ttl if ttl is not None else ttl_seconds())
+    # §7.3: the durable record outlives the lease; a session that opens the mic is a voice session
+    # even after an overnight idle gap expires the lease above.
+    stamp_last_session(session_id, session_key)
     return len(keys)
 
 
@@ -130,6 +138,7 @@ def touch_session(session_id: Any = "", session_key: Any = "", *, ttl: Optional[
         existing = _overlapping_locked(keys)
         duration = _leases[existing[0]][1] if existing else (ttl if ttl is not None else ttl_seconds())
         _store_locked([*keys, *(key for group in existing for key in group)], now, duration)
+    stamp_last_session(session_id, session_key)
     return True
 
 
@@ -179,3 +188,109 @@ def reset() -> None:
     """Forget every lease (tests, and a hard disconnect sweep)."""
     with _lock:
         _leases.clear()
+
+
+# ── The durable last-voice-session record (§7.3, r1 I3) ────────────────────────────────────────
+#
+# The leases above die with the process, and an overnight session's lease has expired long before
+# a restart (900 s idle), so at stop time the registry is empty for exactly the case that matters.
+# This record is the durable fact instead: one entry per profile, stamped by the two places that
+# already know a live-voice turn happened (``open_session`` and ``touch_session``), read by the
+# shutdown path to write the resume intent, and read by the boot sweep to resume the conversation.
+#
+# It is written to the OWNING profile's home (resolved from the session key's namespace, not from
+# the ambient scope: the audio endpoint calls ``open_session`` outside a profile scope), so a
+# multiplexed gateway serving Ani's overnight voice session records it under Ani's profile.
+
+RECORD_NAME = "voice_last_session.json"
+# One write per profile per minute: a talkative session touches on every turn, and this file only
+# needs to be accurate to the minute for a 12 h age bound.
+RECORD_THROTTLE_S = 60.0
+_record_written_at: dict[str, float] = {}
+
+
+def _profile_of(session_key: Any) -> Optional[str]:
+    """The profile owning *session_key* (``agent:<name>:...``), else the active profile name."""
+    try:
+        from session_keys import profile_from_session_key
+
+        name = profile_from_session_key(str(session_key or ""))
+        if name:
+            return name
+    except Exception:
+        logger.debug("voice record: session-key profile read failed", exc_info=True)
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+
+        return get_active_profile_name() or "default"
+    except Exception:
+        logger.debug("voice record: active profile read failed", exc_info=True)
+        return "default"
+
+
+def profile_home(profile: Optional[str]) -> Optional[Any]:
+    """The HERMES_HOME of *profile*, or None when it cannot be resolved."""
+    try:
+        from hermes_cli.profiles import get_profile_dir
+
+        return Path(get_profile_dir(profile or "default"))
+    except Exception:
+        logger.debug("voice record: profile home resolution failed", exc_info=True)
+        return None
+
+
+def record_path(home) -> Path:
+    """``<profile home>/state/voice_last_session.json``."""
+    return Path(home) / "state" / RECORD_NAME
+
+
+def read_last_session(home) -> Optional[dict]:
+    """The profile's durable voice record, or None when absent/unreadable."""
+    try:
+        payload = json.loads(record_path(home).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def stamp_last_session(session_id: Any = "", session_key: Any = "", *, now: Optional[float] = None,
+                       throttle: Optional[float] = None) -> bool:
+    """Write the profile's durable voice record: this session held the microphone just now.
+
+    Best-effort and throttled per profile (``RECORD_THROTTLE_S``): the file is only consulted by a
+    shutdown's resume intent, which bounds it by ``agent.restart_voice_intent_max_age``. Returns
+    True when it wrote. A record is never removed here — the boot sweep deletes the intent, and the
+    age bound retires the record.
+    """
+    keys = _keys(session_id, session_key)
+    if not keys:
+        return False
+    profile = _profile_of(session_key)
+    home = profile_home(profile)
+    if home is None:
+        return False
+    stamp = time.time() if now is None else float(now)
+    window = RECORD_THROTTLE_S if throttle is None else float(throttle)
+    with _lock:
+        last = _record_written_at.get(profile)
+        if window > 0 and last is not None and stamp - last < window:
+            return False
+        _record_written_at[profile] = stamp
+    payload = {
+        "profile": profile,
+        "session_key": str(session_key or "").strip(),
+        "session_id": str(session_id or "").strip(),
+        "platform": "local",
+        "last_voice_at": round(stamp, 3),
+        "process_pid": os.getpid(),
+    }
+    try:
+        path = record_path(home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+        return True
+    except Exception:
+        logger.debug("voice record write failed for %s", profile, exc_info=True)
+        return False

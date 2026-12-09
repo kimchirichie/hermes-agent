@@ -90,3 +90,48 @@ def test_the_close_endpoint_accepts_an_empty_body(client):
     resp = client.post("/api/audio/voice-live/session/close", json={})
 
     assert resp.status_code == 200 and resp.json()["ok"] is True
+
+
+def test_a_voice_client_reconnect_reschedules_the_pending_local_turn(client, monkeypatch):
+    """§7.3 Change 3: a boot-scheduled text turn is spoken once the microphone is back.
+
+    The endpoint re-calls ``_schedule_resume_pending_sessions`` for the LOCAL platform only, so the
+    still-pending turn on this voice session is picked up on reconnect (and a pending turn on
+    another platform is not).
+    """
+    from gateway.config import Platform
+
+    monkeypatch.setattr("speech.voice.live.create_webrtc_session", _created)
+    calls = []
+
+    class _Runner:
+        def _schedule_resume_pending_sessions(self, platform=None):
+            calls.append(platform)
+            return 1
+
+    client.app.state.gateway_runner = _Runner()
+    try:
+        resp = client.post("/api/audio/voice-live/session",
+                           json={"sdp": "v=0\r\n", "session_id": "sid", "session_key": "session-key"})
+    finally:
+        client.app.state.gateway_runner = None
+
+    assert resp.status_code == 200
+    assert calls == [Platform.LOCAL]
+
+
+def test_a_failed_reschedule_never_fails_the_voice_session(client, monkeypatch):
+    """A resume-scheduling failure is swallowed: the microphone still comes up."""
+    monkeypatch.setattr("speech.voice.live.create_webrtc_session", _created)
+
+    class _Runner:
+        def _schedule_resume_pending_sessions(self, platform=None):
+            raise RuntimeError("session store unavailable")
+
+    client.app.state.gateway_runner = _Runner()
+    try:
+        resp = client.post("/api/audio/voice-live/session", json={"sdp": "v=0\r\n", "session_id": "sid"})
+    finally:
+        client.app.state.gateway_runner = None
+
+    assert resp.status_code == 200 and resp.json()["ok"] is True

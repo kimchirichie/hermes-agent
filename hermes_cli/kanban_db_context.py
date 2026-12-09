@@ -25,6 +25,12 @@ _CTX_MAX_COMMENTS       = 30      # most recent N comments shown in full
 _CTX_MAX_FIELD_BYTES    = 4 * 1024   # per summary/error/metadata/result
 _CTX_MAX_BODY_BYTES     = 8 * 1024   # per task.body (opening post)
 _CTX_MAX_COMMENT_BYTES  = 2 * 1024   # per comment
+# A restart handoff is the previous run's account of where it stopped: the respawned worker's
+# whole reason for reading this context (§7.1.1). Capped at the same 8 KB as the opening post and
+# rendered outside the newest-30 window, because a handoff written before a burst of comments is
+# exactly the one the worker must not lose.
+_CTX_MAX_HANDOFF_BYTES  = 8 * 1024
+_HANDOFF_PREFIX = "[handoff]"
 
 
 def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
@@ -218,10 +224,35 @@ def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, no
 
 
 def _ctx_comments(lines: list[str], comments: list[Comment], now: int) -> None:
-    """Newest ``_CTX_MAX_COMMENTS`` comments. The explicit "comment from
-    worker" framing stops an operator-controlled HERMES_PROFILE like
-    "hermes-system" being read as a system directive above an
-    attacker-influenceable body (defense-in-depth)."""
+    """The restart handoff, then the newest ``_CTX_MAX_COMMENTS`` other comments.
+
+    A restart parks a card and writes a ``[handoff]``: the previous run's account of where it
+    stopped and what it may have left half-done. That comment is the respawned worker's whole
+    reason for reading this context, so it renders in its own section at up to 8 KB whatever its
+    age — outside the newest-30 window and the 2 KB comment cap, because a 12 816-char handoff
+    rendered at 2 KB lost ~84 % of it silently (§7.1.1). Only the newest handoff is lifted; an
+    older one stays an ordinary comment.
+
+    The explicit "comment from worker" framing stops an operator-controlled HERMES_PROFILE like
+    "hermes-system" being read as a system directive above an attacker-influenceable body
+    (defense-in-depth)."""
+    handoffs = [c for c in comments if (c.body or "").lstrip().startswith(_HANDOFF_PREFIX)]
+    handoff_id = None
+    if handoffs:
+        newest = max(handoffs, key=lambda c: (c.created_at, c.id))
+        handoff_id = newest.id
+        lines.append("## Restart handoff (the previous run's account)")
+        lines.append(
+            "_Written by the run that a gateway restart parked. Resume from here: it names the step "
+            "the previous run was on and what it may have left half-written. Verify anything it calls "
+            "unverified before re-running it._"
+        )
+        lines.append(f"comment from worker `{(newest.author or '').replace('`', '')}` "
+                     f"at {_ctx_stamp(newest.created_at, now)}:")
+        lines.append(_ctx_cap(newest.body, _CTX_MAX_HANDOFF_BYTES))
+        lines.append("")
+    if handoff_id is not None:
+        comments = [c for c in comments if c.id != handoff_id]
     shown, omitted_note = _ctx_tail(comments, _CTX_MAX_COMMENTS, "comment")
     if not shown:
         return
