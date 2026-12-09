@@ -507,6 +507,10 @@ class AdmissionRepository(Protocol):
         """A queued, started or unknown admission on ``session_id``, or a live worker on ``session_id`` or ``target``."""
         ...
 
+    def live_worker_states(self, *, session_id: str) -> frozenset[str]:
+        """The statuses of workers a live owner may still be running over ``session_id``'s runtime lineage: ``registered`` or ``running`` only. ``unknown`` is recovery's verdict on a lost worker, not live work."""
+        ...
+
     def webhook_ingress_payloads(self, *, chat_id: str) -> builtins.list[Mapping[str, Any]]:
         """Payloads of the signed webhook ingress admissions for ``chat_id``: ``native_text_v1.source`` names the chat on platform ``webhook`` and carries no ``automation``."""
         ...

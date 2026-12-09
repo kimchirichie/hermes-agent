@@ -319,6 +319,19 @@ def _busy(holder, session_id, target):
         return conn.execute(_BUSY_SQL, (session_id, session_id, target)).fetchone() is not None
 
 
+def live_worker_states(holder, session_id):
+    """Statuses of workers a live owner may still be running over *session_id*'s runtime lineage:
+    ``registered`` or ``running`` only. ``unknown`` is recovery's verdict on a lost worker, not live
+    work (``worker_states`` also returns it, which is why a claim treats it as a block)."""
+    from ..workers._runtime_workers import runtime_lineage
+    with holder._read_ctx() as conn:
+        lineage = runtime_lineage(conn, session_id)
+        return frozenset(row[0] for row in conn.execute(
+            "SELECT DISTINCT status FROM worker_executions WHERE session_id IN "
+            "(SELECT value FROM json_each(?)) AND status IN ('registered','running')",
+            (json.dumps(sorted(lineage)),)))
+
+
 def webhook_ingress_payloads(holder, chat_id):
     # Only the signed ingress admission carries the destination; later automation rows
     # (process/watch completions) on the same chat share its source but never compete.

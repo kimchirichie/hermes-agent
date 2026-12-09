@@ -272,6 +272,9 @@ class SessionAuthority:
         # (gateway/session_viewer_close); a viewer attaching again cancels it.
         self.pending_closes = {}
         self.orphan_closes = {}  # session id -> grace timer of a session left with no viewer, never closed
+        # session id -> grace timer of a person's ``unknown`` turn on a session nobody is watching
+        # (gateway/session_orphaned_unknown): it settles interrupted once the grace elapses.
+        self.orphan_unknown_sweeps = {}
         self.queued_closes = collections.deque()
         self.close_worker = None
         # Logical owner rotated away by the exhaustion auto-reset -> its session key: an admission
@@ -1754,6 +1757,10 @@ class SessionAuthority:
                         cleared, rechecked = await unknown_refusal_cleared(self, ref, rechecked)
                         if cleared:
                             continue
+                        # A person's turn on a session nobody is watching has nobody to Discard it:
+                        # arm the bounded sweep that settles it (gateway/session_orphaned_unknown).
+                        from gateway.session_orphaned_unknown import arm_orphaned_unknown_sweep_async
+                        await arm_orphaned_unknown_sweep_async(self, ref.session_id)
                     if exc.reason in ('admission_conflict', 'stale_hosted_task'):
                         # Refuse only after the same head conflicts twice: never a successor a
                         # cancellation advanced to, or an older row behind a redirect. A stale hosted
@@ -1981,4 +1988,9 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     epochs[store_key] = epoch
     from gateway.session_detached import watch_routes
     watch_routes(runner, store)
+    # A person's turn the previous owner left ``unknown`` on a session with no viewer is never
+    # settled by anything: arm its sweep now, so a session with nothing queued behind it still
+    # recovers instead of waiting for its next input to find the FIFO paused.
+    from gateway.session_orphaned_unknown import arm_boot_orphaned_unknowns
+    await arm_boot_orphaned_unknowns(authority)
     return authority

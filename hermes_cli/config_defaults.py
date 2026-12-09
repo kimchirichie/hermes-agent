@@ -2228,6 +2228,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Seconds before a local session with no viewer is ended (resumable) once its turn settles; 0 = never; after a
         # restart also >= 6h idle. Unset: dashboard.ws_orphan_reap_grace_s: 0 / startup_orphan_sweep: false opt out.
         "orphan_end_grace_s": 300.0,
+        # Seconds a person's turn a dead owner left `unknown` waits on a session nobody is watching
+        # (no viewer, no live worker) before it settles `interrupted` (never replayed) and the FIFO
+        # behind it drains; 0 = never (resolve it by hand). A viewer that attaches inside the window
+        # re-arms it, and a row this owner stamped is never settled by the sweep.
+        "orphan_unknown_grace_s": 300.0,
     },
     "onboarding": {
         "seen": {},

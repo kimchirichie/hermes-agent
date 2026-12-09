@@ -278,6 +278,10 @@ class SQLiteAdmissionRepository:
         with refused():
             return owner._busy(self._store.holder(), session_id, target)
 
+    def live_worker_states(self, *, session_id: str) -> frozenset[str]:
+        with refused():
+            return owner.live_worker_states(self._store.holder(), session_id)
+
     def webhook_ingress_payloads(self, *, chat_id: str) -> builtins.list[Mapping[str, Any]]:
         with refused():
             return owner.webhook_ingress_payloads(self._store.holder(), chat_id)
