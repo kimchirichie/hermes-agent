@@ -83,6 +83,14 @@ _STORED_LOST_CHAT_TURN_NOTICE = (
     "not be run again. It may have partly run: check what it did before you send it again. The "
     "conversation is not paused, so your next message runs normally."
 )
+# A person's turn a dead owner left ``unknown`` on a session nobody is watching (no viewer, no live
+# worker): the FIFO is paused behind it, and nobody is left to Discard it. It settles interrupted
+# after a bounded grace and is never re-run, so the person is told plainly to resend if they still
+# want it (gateway/session_orphaned_unknown).
+INTERRUPTED_TURN_NOTICE = (
+    "This message was interrupted before it ran and was not run again. Send it again if you still "
+    "want it carried out."
+)
 
 
 # ---- safety-refused turn, retained for display only -------------------------------------------
@@ -100,8 +108,8 @@ def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     """``FAILED_TURN_DISPLAY_KIND`` for a boundary row persisted before the closers typed it
     (exact notice text, so a real reply quoting it stays a reply); read-side only."""
     if role == "assistant" and isinstance(content, str) and content.strip() in (
-        FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE, AUTOMATION_INTERRUPTED_NOTICE, LOST_CHAT_TURN_NOTICE,
-        _STORED_LOST_CHAT_TURN_NOTICE,
+        FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE, AUTOMATION_INTERRUPTED_NOTICE,
+        LOST_CHAT_TURN_NOTICE, _STORED_LOST_CHAT_TURN_NOTICE, INTERRUPTED_TURN_NOTICE,
     ):
         return FAILED_TURN_DISPLAY_KIND
     return None
