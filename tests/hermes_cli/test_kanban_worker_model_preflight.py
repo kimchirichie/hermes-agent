@@ -99,6 +99,50 @@ def _card(**kw):
 _LAB_ENTRY = [{"name": "lab", "base_url": "https://lab.example.test/v1", "model": "entry-model"}]
 
 
+def test_the_profiles_worker_model_runs_its_cards_without_a_stamp():
+    """``kanban.worker_model`` keeps a profile's SESSIONS on one model while its cards run another,
+    so a dispatcher default needs no per-card stamp and no sweeper polling the board."""
+    from hermes_cli.kanban_worker_preflight import task_model
+
+    config = {"model": {"default": "paid-session-model"}, "kanban": {"worker_model": "local-spark"}}
+    assert task_model(_card(), config) == ("local-spark", False)
+
+
+def test_a_pinned_card_ignores_the_profiles_worker_model():
+    from hermes_cli.kanban_worker_preflight import task_model
+
+    config = {"model": {"default": "paid-session-model"}, "kanban": {"worker_model": "local-spark"}}
+    assert task_model(_card(model_override="pinned-model"), config) == ("pinned-model", False)
+
+
+@pytest.mark.parametrize("kanban_block", [{}, {"worker_model": ""}, {"worker_model": "   "}, {"worker_model": None}],
+                         ids=["absent", "empty", "blank", "none"])
+def test_an_unset_worker_model_falls_back_to_the_profiles_default(kanban_block):
+    from hermes_cli.kanban_worker_preflight import task_model
+
+    config = {"model": {"default": "paid-session-model"}, "kanban": kanban_block}
+    assert task_model(_card(), config) == ("paid-session-model", False)
+
+
+def test_group_membership_reads_the_same_worker_model(tmp_path, monkeypatch):
+    """The dispatcher groups a card by the model it will RUN, so ``_profile_default_model`` must
+    resolve ``kanban.worker_model`` exactly as ``task_model`` does - otherwise a card lands in the
+    spark group's cap while spawning on the profile default, or the reverse."""
+    from hermes_cli import config as config_mod
+    from hermes_cli import kanban_db_dispatch as dispatch
+
+    monkeypatch.setattr(dispatch, "_profile_default_model", dispatch._profile_default_model)
+    monkeypatch.setattr(config_mod, "read_user_config_raw",
+                        lambda path: {"model": {"default": "paid-session-model"},
+                                      "kanban": {"worker_model": "local-spark"}})
+    monkeypatch.setattr("hermes_cli.profiles.get_profile_dir", lambda profile: tmp_path)
+    assert dispatch._profile_default_model("mumu") == "local-spark"
+
+    monkeypatch.setattr(config_mod, "read_user_config_raw",
+                        lambda path: {"model": {"default": "paid-session-model"}, "kanban": {}})
+    assert dispatch._profile_default_model("mumu") == "paid-session-model"
+
+
 def test_a_cards_provider_always_comes_with_its_model(dispatch_profile):
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
