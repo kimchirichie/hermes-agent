@@ -218,6 +218,20 @@ def collect_acceptance(contract: str, published_pr: str | None,
             raise ValueError("PR is closed or current head is unavailable")
         protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
         required = {(r["context"], (r.get("app") or {}).get("databaseId")) for r in protection.get("requiredStatusChecks", [])}
+        if pr["state"] == "MERGED" and pr.get("merged"):
+            # A merged PR is finished work, and there is no head left to demand check-runs
+            # for. GitHub enforced whatever the repository requires at merge time; the merge
+            # commit is the terminal evidence (t_0a204f22). Required contexts, when the
+            # policy was readable, are recorded for the audit trail but do not veto.
+            #
+            # This short-circuit runs BEFORE the rules read on purpose (t_f8543017). Both
+            # policy reads need rights a lane token cannot hold: the GraphQL
+            # branchProtectionRule field is FORBIDDEN to every fine-grained PAT and App
+            # token, and `GET /branches/{b}/protection` needs repository administration. A
+            # merged PR must never be held open by a read about a policy the merge already
+            # satisfied, or shipped work becomes unclosable in every lane without admin.
+            receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
+            return _settle(_merged_acceptance(receipt, repo, number, pr, sha, profile_home))
         rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
                      paginate=True, profile_home=profile_home)
         for page in rules:
@@ -226,12 +240,6 @@ def collect_acceptance(contract: str, published_pr: str | None,
                     required.update((r["context"], r.get("integration_id"))
                                     for r in rule["parameters"]["required_status_checks"])
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
-        if pr["state"] == "MERGED" and pr.get("merged"):
-            # A merged PR is finished work, and there is no head left to demand check-runs
-            # for. GitHub enforced whatever the repository requires at merge time; the merge
-            # commit is the terminal evidence (t_0a204f22). Required contexts, when the
-            # policy was readable, are recorded for the audit trail but do not veto.
-            return _settle(_merged_acceptance(receipt, repo, number, pr, sha, profile_home))
         if not required:
             if denied:
                 # The policy itself was unreadable: we cannot say whether checks were
