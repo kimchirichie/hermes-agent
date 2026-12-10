@@ -2110,14 +2110,22 @@ def normalize_group_caps(raw: Any) -> list[GroupCap]:
 
 
 def _profile_default_model(profile: str) -> Optional[str]:
-    """The profile's configured default model, ``None`` when unreadable."""
+    """The model this profile's cards run on: ``kanban.worker_model`` when set, else the profile's
+    configured default model (``None`` when unreadable). The two must agree with
+    :func:`hermes_cli.kanban_worker_preflight.task_model`, or a card joins a group by a model it
+    will not actually run."""
     try:
         from hermes_cli.config import read_user_config_raw
         from hermes_cli.profiles import get_profile_dir
 
-        model = read_user_config_raw(get_profile_dir(profile) / "config.yaml").get("model")
+        raw = read_user_config_raw(get_profile_dir(profile) / "config.yaml")
     except Exception:
         return None
+    pinned = (raw.get("kanban") or {}) if isinstance(raw, Mapping) else {}
+    pinned = pinned.get("worker_model") if isinstance(pinned, Mapping) else None
+    if isinstance(pinned, str) and pinned.strip():
+        return pinned.strip()
+    model = raw.get("model") if isinstance(raw, Mapping) else None
     if isinstance(model, Mapping):
         model = model.get("default") or model.get("model")
     return model.strip() if isinstance(model, str) and model.strip() else None

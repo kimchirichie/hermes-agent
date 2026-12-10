@@ -1837,6 +1837,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # fan-out workflows that would otherwise saturate one profile's local model / API quota / browser
         # pool while leaving other profiles idle. See #21582.
         "max_in_progress_per_profile": None,
+        # Model THIS profile's cards run on when a card pins none (set in the PROFILE's config.yaml,
+        # under ``kanban.worker_model``). It lets a profile keep its interactive sessions on one model
+        # while its dispatched cards run on a cheaper or local one, with no per-card stamp and no
+        # sweeper. Empty/unset = the profile default model, as before. The dispatcher's group and lane
+        # membership reads the same value, so a card is capped by the lane it will actually run on.
+        "worker_model": "",
         # Shared group caps across ALL boards: {name: {profiles: [...], max: N}}. Members share one
         # running budget, e.g. every profile that hits the same local model server. None = no groups.
         "group_caps": None,
