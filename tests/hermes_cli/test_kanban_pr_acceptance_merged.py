@@ -226,3 +226,61 @@ def test_merged_pr_without_merge_commit_is_missing_not_merged(monkeypatch):
     assert receipt["ok"] is False
     assert receipt["classification"] == "missing"
     assert receipt["cause"] == "work"
+
+
+def test_merged_pr_completes_when_both_policy_reads_are_denied(monkeypatch):
+    """t_f8543017: shipped work must close even though no lane token can read the policy.
+
+    Live 2026-12-10 on omni-pipeline#1232 and #1236: the GraphQL ``branchProtectionRule``
+    field is FORBIDDEN to every fine-grained PAT / App token, ``GET /branches/main/protection``
+    answers 403 (repository administration), and ``/rules/branches/main`` 403s for a token
+    without Administration read. The merged short-circuit must therefore run BEFORE any
+    policy read — a merge already satisfied the policy, and demanding it back made finished
+    cards unclosable in every lane (3 identical ``infra`` retries on cs#308 / oap#930).
+    """
+    _kb, _kbc, acc, _store = _mods()
+    monkeypatch.setattr(acc, "_graphql", lambda q, h, tolerate_field_denial=False: {
+        "data": {"repository": {"pullRequest": {
+            "headRefOid": HEAD, "baseRefName": "main", "state": "MERGED", "merged": True,
+            "mergeCommit": {"oid": MERGE}, "reviewDecision": "APPROVED",
+            "baseRef": {"branchProtectionRule": None}}}},
+        "errors": [{"type": "FORBIDDEN", "path": ["repository", "pullRequest", "baseRef",
+                                                 "branchProtectionRule"]}]})
+
+    def denied_api(endpoint, **kw):
+        if "/rules/branches/" in endpoint:
+            raise acc._GateAuthError(f"HTTP 403 on {endpoint.split('?')[0]}")
+        if "/pulls/" in endpoint and "/reviews" in endpoint:
+            return [[{"id": 9, "user": {"login": "sinbros-reviewer[bot]"},
+                      "state": "APPROVED", "commit_id": HEAD,
+                      "submitted_at": "2026-12-10T01:15:40Z"}]]
+        if "/commits/" in endpoint:
+            return {"sha": endpoint.rsplit("/", 1)[-1]}
+        raise AssertionError(f"unexpected endpoint {endpoint}")
+
+    monkeypatch.setattr(acc, "_api", denied_api)
+    receipt = acc.collect_acceptance("acme/repo", "https://github.com/acme/repo/pull/7")
+    assert receipt["ok"] is True, receipt
+    assert receipt["classification"] == "merged"
+    assert receipt["merge_commit"] == MERGE
+    assert receipt["merge_commit_verified"] is True
+    assert [a["user"] for a in receipt["approvals"]] == ["sinbros-reviewer[bot]"]
+    assert receipt.get("cause") is None
+
+
+def test_open_pr_with_a_denied_policy_read_is_never_read_as_success(monkeypatch):
+    """The reorder must not loosen OPEN PRs: a policy it cannot read still refuses."""
+    _kb, _kbc, acc, _store = _mods()
+    monkeypatch.setattr(acc, "_graphql", lambda q, h, tolerate_field_denial=False: {
+        "data": {"repository": {"pullRequest": {
+            "headRefOid": HEAD, "baseRefName": "main", "state": "OPEN", "merged": False,
+            "mergeCommit": None, "reviewDecision": None,
+            "baseRef": {"branchProtectionRule": None}}}},
+        "errors": [{"type": "FORBIDDEN", "path": ["repository", "pullRequest", "baseRef",
+                                                 "branchProtectionRule"]}]})
+    monkeypatch.setattr(acc, "_api", lambda endpoint, **kw: [[]])
+    receipt = acc.collect_acceptance("acme/repo", "https://github.com/acme/repo/pull/7")
+    assert receipt["ok"] is False
+    assert receipt["classification"] == "infra"
+    assert receipt["cause"] == "checker"
+
