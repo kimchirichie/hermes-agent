@@ -11,6 +11,7 @@ org's private repos (#122689).
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -139,6 +140,16 @@ def _gh_env(profile_home: str | None) -> dict[str, str] | None:
     instead of overlaying the whole scope (#134669: the gh child never needs
     the assignee's provider keys or adapter secrets).
     ``None`` keeps the ambient env — unassigned cards behave exactly as before.
+
+    A profile with no login of its own reads as the HOST login instead of failing
+    closed on a config dir that does not exist (t_f8543017). Failing closed made
+    every PR-contract card assigned to a profile that has never been given a
+    GitHub identity permanently unclosable — mumu, sarah and rick hold no
+    ``GH_TOKEN`` and no ``<profile>/gh/hosts.yml``, and the gateway serves cards
+    from the launch home, so ``gh`` exited 4 ("no login") on fused, deployed work
+    (omni-pipeline#1232 closed as ``auth``; already-merged PR, nothing missing).
+    The read stays read-only board verification, and :func:`_gh_login` stamps
+    which login produced it on the receipt, so it is never silent.
     """
     if not profile_home:
         return None
@@ -146,6 +157,7 @@ def _gh_env(profile_home: str | None) -> dict[str, str] | None:
     from terminal_backends.local import _is_routed_home, hermes_subprocess_env, served_profile_child_env
     base = hermes_subprocess_env(inherit_credentials=False)
     routed = _is_routed_home(profile_home)
+    host_config = os.environ.get("GH_CONFIG_DIR") or ""
     if routed:
         # The launcher's own gh login must not reach the child: GH_TOKEN/GITHUB_TOKEN are
         # already scrubbed by hermes_subprocess_env, but the enterprise trio (GH_HOST,
@@ -159,11 +171,32 @@ def _gh_env(profile_home: str | None) -> dict[str, str] | None:
     env.update((key, scope[key]) for key in _GH_GITHUB_LOGIN_KEYS if scope.get(key))
     env.update((key, scope[key]) for key in _GH_TRANSPORT_KEYS if key in scope)  # NO_PROXY= clears
     if routed and not (env.keys() & set(_GH_GITHUB_LOGIN_KEYS)):
-        # HOME/XDG_CONFIG_HOME are still the launch process's: without a login of its own the
-        # child would fall through to ~/.config/gh/hosts.yml — the ambient login. Pin gh's config
-        # to a profile-owned dir so it fails "not logged in" (exit 4 -> auth) instead.
-        env["GH_CONFIG_DIR"] = str(Path(profile_home) / "gh")
+        # HOME/XDG_CONFIG_HOME are still the launch process's, so an unset GH_CONFIG_DIR
+        # means gh reads the HOST user's login. Prefer a profile-owned config when one
+        # exists (it is that profile's identity), then the host's, then gh's own default.
+        own = Path(profile_home) / "gh"
+        if (own / "hosts.yml").is_file():
+            env["GH_CONFIG_DIR"] = str(own)
+        elif host_config:
+            env["GH_CONFIG_DIR"] = host_config
+        # else: leave it unset — gh falls through to the host user's ~/.config/gh.
     return env
+
+
+def _gh_login(profile_home: str | None) -> str:
+    """Which login reads the repository: the card's profile, or the host's own.
+
+    Recorded on every receipt so a read made by the host login is visible instead of
+    silent (#122689): ``profile`` means the assignee's own credentials answered.
+    """
+    if not profile_home:
+        return "host"
+    from agent.secret_scope import build_profile_secret_scope
+    scope = build_profile_secret_scope(Path(profile_home))
+    if any(scope.get(key) for key in _GH_GITHUB_LOGIN_KEYS):
+        return "profile"
+    return "profile" if (Path(profile_home) / "gh" / "hosts.yml").is_file() else "host"
+
 
 
 def _assignee_profile_home(assignee: str | None) -> str | None:
@@ -188,6 +221,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
                            "Use kanban_block if human input is needed; receipts remain on the task event log."}
     try:
         profile_home = _assignee_profile_home(assignee)
+        receipt["login"] = _gh_login(profile_home)
         declared = _PR.fullmatch(contract)
         url = contract if declared else published_pr
         match = _PR.fullmatch(url or "")
@@ -292,7 +326,13 @@ def collect_acceptance(contract: str, published_pr: str | None,
         receipt["ok"] = receipt["classification"] == "success"
         return _settle(receipt)
     except _GateAuthError as exc:
-        login = f"assignee profile {assignee!r}'s gh login" if assignee else "the ambient gh login"
+        if not assignee:
+            login = "the ambient gh login"
+        elif receipt.get("login") == "profile":
+            login = f"assignee profile {assignee!r}'s gh login"
+        else:
+            login = (f"the host gh login (profile {assignee!r} has no login of its own, and "
+                     f"neither login can read the repository)")
         receipt.update(classification="auth",
                        detail=f"GitHub refused the acceptance read ({exc}) as {login}; "
                               "fix that profile's GitHub credentials/access to the repository, then retry completion.")
