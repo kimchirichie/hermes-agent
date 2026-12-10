@@ -241,6 +241,25 @@ How it works: pressing the voice button opens a WebRTC session from the desktop 
 
 Not supported in this mode: the Nous-managed audio proxy (direct key only), the CLI/TUI (`/voice` keeps the chained loop), and the `tts` tool (it keeps using `tts.provider`).
 
+#### Sophon-Live: the same mode against a self-hosted model
+
+`sophon-live` speaks the same full-duplex client protocol to a local voice model behind its bridge
+instead of OpenAI. Set `voice_chat_mode: sophon-live` and point `voice.sophon_live.base_url` at the
+bridge (no API key needed):
+
+```yaml
+voice:
+  voice_chat_mode: sophon-live   # chained (default) | gpt-live | sophon-live
+  sophon_live:
+    base_url: http://spark-c:8790/v1   # the bridge address; required for this mode
+    model: sophon-realtime             # default
+    voice: willow                      # default
+    instructions: ""                   # optional extra persona sentences
+```
+
+Without `voice.sophon_live.base_url` the desktop reports `sophon_live_available: false` and falls
+back to the chained mode, exactly as `gpt-live` does without a key.
+
 ### Voice chat model
 
 Spoken turns can run on a different (usually faster) model than the one you type to. Set the `voice_chat` auxiliary slot, in Settings → Models → Auxiliary models on Desktop, in `hermes model` → Auxiliary models, or in config.yaml:

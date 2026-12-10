@@ -340,9 +340,10 @@ def _journal():
 def _launch_epoch(runner) -> Optional[int]:
     """The runtime epoch of the launch profile's authority — the epoch this process stamped rows with.
 
-    §7.2 settles an ``unknown`` admission only when its ``owner_epoch`` is the epoch of the instance
-    that stopped, and this is the one durable place the stopping process can record that value: the
-    ``force`` journal line it writes before its park.
+    Kept for the journal's legacy ``epoch=`` field. §7.2 does NOT key on it alone: epochs are per
+    store (``persistence._runtime_ends``), so one launch epoch compared against every served
+    profile's rows both misses the stopped instance's own row on a secondary and lets a stale row
+    on any store whose epoch happens to equal it settle. ``_stop_epochs`` is what settlement reads.
     """
     for attr in ("session_authority", "session_authority_launch"):
         authority = getattr(runner, attr, None)
@@ -359,6 +360,46 @@ def _launch_epoch(runner) -> Optional[int]:
     except Exception:
         logger.debug("restart: launch epoch read failed", exc_info=True)
     return None
+
+
+def _stop_epochs(runner) -> dict[str, int]:
+    """``{profile_id: owner_epoch}`` of every authority this instance served, for the stop's force line.
+
+    Every profile home has its own ``runtime_epoch`` counter (default 241, ani 245, worker 101 on a
+    live multiplexer), so a single launch epoch cannot attribute an ``unknown`` row on a secondary
+    to this restart. The stop journals the whole map; boot settlement then compares each row
+    against ITS profile's epoch and refuses every profile the stopping process did not serve.
+    """
+    try:
+        from gateway.session_authorities import all_authorities
+
+        epochs: dict[str, int] = {}
+        for authority in all_authorities(runner):
+            epoch = getattr(authority, "epoch", None)
+            profile_id = getattr(authority, "profile_id", None)
+            if epoch is not None and profile_id:
+                epochs[str(profile_id)] = int(epoch)
+        return epochs
+    except Exception:  # a runner without authorities: an empty map settles nothing (safe default)
+        logger.debug("restart: stop epochs read failed", exc_info=True)
+        return {}
+
+
+def _launch_profile(runner) -> Optional[str]:
+    """The launch profile's id, so a legacy ``epoch``-only force line can still name its own store."""
+    try:
+        authority = getattr(runner, "session_authority", None)
+        profile_id = getattr(authority, "profile_id", None)
+        if profile_id:
+            return str(profile_id)
+        from gateway.session_authorities import active_authority
+
+        authority = active_authority(runner)
+        profile_id = getattr(authority, "profile_id", None)
+        return str(profile_id) if profile_id else None
+    except Exception:
+        logger.debug("restart: launch profile read failed", exc_info=True)
+        return None
 
 
 def park_at_stop(runner, reason: str) -> list[dict]:
@@ -383,7 +424,8 @@ def park_at_stop(runner, reason: str) -> list[dict]:
     journal = _journal()
     if journal is not None:
         journal.write("force", restart_id, reason=reason,
-                      phase=getattr(runner, "_restart_phase", None), epoch=_launch_epoch(runner))
+                      phase=getattr(runner, "_restart_phase", None), epoch=_launch_epoch(runner),
+                      epochs=_stop_epochs(runner), launch_profile=_launch_profile(runner))
     _write_voice_intent(restart_id)
     from hermes_cli.kanban_shutdown_park import park_all_running, signal_parked
     try:

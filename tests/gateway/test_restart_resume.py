@@ -806,7 +806,11 @@ async def test_a_tripped_restart_loop_guard_gets_no_voice_turn(tmp_path, monkeyp
 
 
 def test_the_voice_record_is_throttled_per_profile(tmp_path, monkeypatch):
-    """§7.3 Change 1: at most one write per minute per profile, and it is written atomically."""
+    """§7.3 Change 1: a repeated stamp of the SAME session is throttled to one write a minute.
+
+    A different session is not throttled: a second voice session inside the window must replace the
+    record at once, or the stop would carry the older conversation's intent and resume the wrong one.
+    """
     from gateway import active_voice
 
     monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda *a, **k: tmp_path)
@@ -816,9 +820,11 @@ def test_the_voice_record_is_throttled_per_profile(tmp_path, monkeypatch):
     assert active_voice.stamp_last_session("sid-1", "agent:main:local:voice-1", now=1000.0) is True
     first = active_voice.read_last_session(tmp_path)
     assert first["session_id"] == "sid-1" and first["process_pid"] == os.getpid()
-    assert active_voice.stamp_last_session("sid-2", "agent:main:local:voice-2", now=1030.0) is False
+    # The same session again inside the window: throttled, the record is unchanged.
+    assert active_voice.stamp_last_session("sid-1", "agent:main:local:voice-1", now=1030.0) is False
     assert active_voice.read_last_session(tmp_path)["session_id"] == "sid-1"
-    assert active_voice.stamp_last_session("sid-2", "agent:main:local:voice-2", now=1061.0) is True
+    # A DIFFERENT session inside the window writes at once (the newest conversation wins).
+    assert active_voice.stamp_last_session("sid-2", "agent:main:local:voice-2", now=1031.0) is True
     assert active_voice.read_last_session(tmp_path)["session_id"] == "sid-2"
 
 
@@ -974,24 +980,30 @@ def _unknown_row(owner_epoch=7, generation=1):
 def test_unknown_settlement_requires_the_epoch_this_restart_stamped():
     """A foreign epoch is left ``unknown`` for a person, even with a live force line."""
     now = time.time()
-    force = {"epoch": 7, "at": now - 30}
-    assert rr.unknown_admission_eligible(_unknown_row(owner_epoch=7), force, now=now, window=3600)
-    assert not rr.unknown_admission_eligible(_unknown_row(owner_epoch=6), force, now=now, window=3600)
+    force = {"epoch": 7, "epochs": {"default": 7}, "launch_profile": "default", "at": now - 30}
+    assert rr.unknown_admission_eligible(_unknown_row(owner_epoch=7), force, now=now, window=3600,
+                                         profile_id="default")
+    assert not rr.unknown_admission_eligible(_unknown_row(owner_epoch=6), force, now=now, window=3600,
+                                             profile_id="default")
 
 
 def test_unknown_settlement_requires_a_force_line_for_this_restart():
     """A missing journal (no force line) settles nothing — the safe default."""
     now = time.time()
-    assert not rr.unknown_admission_eligible(_unknown_row(), None, now=now, window=3600)
-    assert not rr.unknown_admission_eligible(_unknown_row(), {}, now=now, window=3600)
+    assert not rr.unknown_admission_eligible(_unknown_row(), None, now=now, window=3600,
+                                             profile_id="default")
+    assert not rr.unknown_admission_eligible(_unknown_row(), {}, now=now, window=3600,
+                                             profile_id="default")
 
 
 def test_unknown_settlement_requires_a_fresh_stop():
     """A force line older than the freshness window leaves the row ``unknown``."""
     now = time.time()
-    force = {"epoch": 7, "at": now - 7200}
-    assert not rr.unknown_admission_eligible(_unknown_row(), force, now=now, window=3600)
-    assert rr.unknown_admission_eligible(_unknown_row(), force, now=now, window=0)  # gate disabled
+    force = {"epoch": 7, "epochs": {"default": 7}, "launch_profile": "default", "at": now - 7200}
+    assert not rr.unknown_admission_eligible(_unknown_row(), force, now=now, window=3600,
+                                             profile_id="default")
+    assert rr.unknown_admission_eligible(_unknown_row(), force, now=now, window=0,
+                                         profile_id="default")  # gate disabled
 
 
 def test_unknown_settlement_ignores_a_journal_for_another_restart(tmp_path, monkeypatch):
@@ -1002,7 +1014,8 @@ def test_unknown_settlement_ignores_a_journal_for_another_restart(tmp_path, monk
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     journal.write("request", "RID-OTHER")
     journal.write("force", "RID-OTHER", epoch=7)
-    assert rr._force_epoch("RID-OTHER") == {"epoch": 7, "at": rr._force_epoch("RID-OTHER")["at"]}
+    force = rr._force_epoch("RID-OTHER")
+    assert force is not None and force["epoch"] == 7
     assert rr._force_epoch("RID-MINE") is None
 
 
@@ -1055,7 +1068,8 @@ async def test_an_unknown_admission_from_this_restart_is_settled_and_turned(tmp_
     close_stores_under(home)
 
     journal.write("request", "RID-SETTLE")
-    journal.write("force", "RID-SETTLE", epoch=stopped_epoch, at=time.time())
+    journal.write("force", "RID-SETTLE", epoch=stopped_epoch, at=time.time(),
+                  epochs={"default": stopped_epoch}, launch_profile="default")
 
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
     runner._running = True
@@ -1066,7 +1080,9 @@ async def test_an_unknown_admission_from_this_restart_is_settled_and_turned(tmp_
     monkeypatch.setattr(GatewayRunner, "persistence", persistence)
     new_authority = await initialize_session_authority(
         runner, profile_id="default", instance_id="after-restart", persistence=persistence)
-    runner.session_authorities = SimpleNamespace(serving=lambda: [new_authority], __iter__=lambda s: iter([new_authority]))
+    runner.session_authorities = SimpleNamespace(serving=lambda: [new_authority], __iter__=lambda s: iter([new_authority]),
+                                                 profile_name=lambda authority: None,
+                                                 active=lambda: new_authority)
     turns = []
 
     async def _record_turn(adapter, event, session_key):
@@ -1079,14 +1095,9 @@ async def test_an_unknown_admission_from_this_restart_is_settled_and_turned(tmp_
     runner._restored_source = lambda entry: entry.origin
     runner._resume_owner_authorized = lambda session_key, source: True
 
-    class _Local:
-        def __init__(self):
-            self.turns = []
+    from gateway.session_local_recovery import local_adapter
 
-        async def handle_message(self, event):
-            self.turns.append(event)
-
-    adapter = _Local()
+    adapter = local_adapter(new_authority)  # production's LOCAL transport: no message handler
     runner.adapters = {Platform.LOCAL: adapter}
     runner._profile_adapters = {}
     runner._delivery_adapter_for = lambda source: adapter
@@ -1099,7 +1110,13 @@ async def test_an_unknown_admission_from_this_restart_is_settled_and_turned(tmp_
         assert settled.status == "terminal" and settled.outcome == "interrupted"
         entry = runner.session_store.lookup_by_session_id(ref.session_id)
         assert entry is not None and entry.resume_pending is True
-        assert turns == [(entry.session_key, "")]
+        # §7.3 C3 r1: the resume turn is an authority admission (the LOCAL adapter has no handler),
+        # committed as local_automation_v1 on the session's own source — never a bare handle_message.
+        resume_rows = [r for r in new_authority.persistence.admissions.list(
+            session_id=ref.session_id, pending_only=False) if "local_automation_v1" in r.payload]
+        assert len(resume_rows) == 1
+        assert resume_rows[0].status == "queued"
+        assert json.loads(resume_rows[0].payload["local_automation_v1"]["identity"])[0] == "restart-resume"
     finally:
         close_stores_under(home)
 
@@ -1125,7 +1142,8 @@ async def test_an_unknown_admission_from_a_foreign_epoch_stays_unknown(tmp_path,
     home = authority.persistence.scope.profile_dir
     close_stores_under(home)
     journal.write("request", "RID-FOREIGN")
-    journal.write("force", "RID-FOREIGN", epoch=authority.epoch + 1000, at=time.time())
+    journal.write("force", "RID-FOREIGN", epoch=authority.epoch + 1000, at=time.time(),
+                  epochs={"default": authority.epoch + 1000}, launch_profile="default")
 
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
     runner._running = True

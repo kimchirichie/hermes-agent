@@ -758,14 +758,91 @@ def _local_adapter_for(runner, entry):
         return None
 
 
+def _local_authority_for(runner, entry):
+    """The authority serving *entry*'s LOCAL profile — by home first, then by the served set.
+
+    ``authority_for_profile_id`` answers through the registry's per-home key, which a test runner's
+    bare ``session_authorities`` list does not implement. The served authorities each name their own
+    ``profile_id`` (a home path), so the fallback matches the entry's profile namespace against that
+    id's basename and never guesses the launch profile for a secondary's session.
+    """
+    from session_keys import profile_from_session_key
+
+    profile = profile_from_session_key(getattr(entry, "session_key", "")) or "default"
+    try:
+        from gateway.session_authorities import authority_for_profile_id
+
+        from hermes_cli.profiles import get_profile_dir
+
+        authority = authority_for_profile_id(runner, get_profile_dir(profile))
+        if authority is not None:
+            return authority
+    except Exception:
+        logger.debug("resume settle: authority resolution failed for %s", entry.session_key, exc_info=True)
+    from pathlib import Path
+
+    from gateway.session_authorities import serving_authorities
+
+    candidates = serving_authorities(runner) or [
+        authority for authority in [getattr(runner, "session_authority", None)] if authority is not None]
+    for candidate in candidates:
+        profile_id = getattr(candidate, "profile_id", None)
+        if profile_id and Path(str(profile_id)).name == profile:
+            return candidate
+    return None
+
+
+async def _admit_local_resume_turn(runner, entry, source) -> Optional[bool]:
+    """Commit the resume turn for a LOCAL (voice) session into its authority's FIFO (§7.3, doctrine 21).
+
+    ``LocalSessionAdapter`` never gets a message handler (``gateway/session_local.py``), so
+    ``adapter.handle_message`` logs "Dropping inbound message: no gateway message handler" and returns
+    while the caller reports the turn scheduled. LOCAL routes follow the authority-admission pattern
+    instead — exactly what ``gateway/wake.py`` does for a push wake on a LOCAL source
+    (``admit_route_wake`` → ``local_automation_v1`` on the live session's own source). The committed
+    row is durable, runs once through the session's drain, and the empty text turns into
+    ``build_resume_recovery_note`` because the settle path already set ``resume_pending``.
+
+    Returns True when the row committed, False when the authority refused, and None when no
+    authority serves this profile (a bare runner): the caller then keeps today's adapter path.
+    """
+    from gateway.config import Platform
+    from gateway.session_authorities import async_owner_scope
+    from gateway.session_local_recovery import local_adapter
+    from persistence.core.errors import AuthorityRefusal
+
+    if getattr(source, "platform", None) is not Platform.LOCAL:
+        return None
+    authority = _local_authority_for(runner, entry)
+    if authority is None:
+        return None
+    adapter = local_adapter(authority)
+    from gateway.session_automation import admit_route_wake
+
+    try:
+        async with async_owner_scope(authority):
+            return bool(await admit_route_wake(runner, adapter, source, "", "restart-resume",
+                                               authority=authority))
+    except AuthorityRefusal as exc:
+        logger.info("resume settle: admission refused for %s (%s); the marker stays pending",
+                    entry.session_key, exc.reason)
+        return False
+    except Exception:
+        logger.warning("resume settle: admission of %s failed; the marker stays pending",
+                       entry.session_key, exc_info=True)
+        return False
+
+
 async def _schedule_one_resume_turn(runner, entry) -> bool:
     """One synthesized empty-text turn on *entry*, the event shape boot auto-resume uses.
 
     The turn's recovery note is the existing one: ``mark_resume_pending(..., "restart_interrupted")``
     set beforehand is what ``run_turn_runner._prepare_turn_message`` turns into
-    ``build_resume_recovery_note`` — no new marker and no new note text (§7.3 Change 3). The slot is
-    claimed BEFORE the spawn, as ``_schedule_resume_pending_sessions`` does, so an inbound message
-    arriving first queues instead of building a second agent.
+    ``build_resume_recovery_note`` — no new marker and no new note text (§7.3 Change 3). A LOCAL
+    session's turn is committed through its authority's FIFO (``_admit_local_resume_turn``), never a
+    bare ``handle_message``: that adapter has no message handler and silently drops it. A messaging
+    session claims its slot BEFORE the spawn, as ``_schedule_resume_pending_sessions`` does, so an
+    inbound message arriving first queues instead of building a second agent.
     """
     from gateway.platforms.event import MessageEvent, MessageType
     from gateway.run import _AGENT_PENDING_SENTINEL
@@ -785,6 +862,9 @@ async def _schedule_one_resume_turn(runner, entry) -> bool:
     # allowlist must not silently receive a full agent turn because it carries a marker.
     if not runner._resume_owner_authorized(entry.session_key, source):
         return False
+    admitted = await _admit_local_resume_turn(runner, entry, source)
+    if admitted is not None:
+        return admitted
     adapter = runner._delivery_adapter_for(source) or _local_adapter_for(runner, entry)
     if adapter is None:
         logger.info("resume settle: no delivery adapter for %s; the marker stays pending",
@@ -852,14 +932,19 @@ async def settle_resume_intent(runner, restart_id: Optional[str], *, now: Option
 
 
 def _force_epoch(restart_id: str) -> Optional[dict]:
-    """The epoch-stamped ``force`` journal line for *restart_id* as ``{epoch, at}``, or None.
+    """The epoch-stamped ``force`` journal line for *restart_id* as ``{epoch, epochs, at}``, or None.
 
     Two ``force`` lines can carry one restart id: ``restart_phases._journal_tick`` writes one when
     the phase reaches ``force`` (it has no epoch — that tick is not a stop), and
     ``restart_phases.park_at_stop`` writes the stop's own line carrying the stopping process's
-    runtime epoch. Only the latter can settle §7.2, so the newest epoch-carrying line wins and a
+    runtime epoch(s). Only the latter can settle §7.2, so the newest epoch-carrying line wins and a
     ``force`` line with no epoch is skipped rather than returned as ``{epoch: None}`` (which would
     settle nothing and, worse, hide the real line behind a first-match read).
+
+    ``epochs`` is the per-profile map the stop journals (``restart_phases._stop_epochs``): each
+    profile home has its own ``runtime_epoch`` counter, so one launch epoch cannot attribute a row
+    on a secondary. A line written before the map existed carries only ``epoch`` and is read as
+    ``{<the serving authority's profile>: epoch}`` by ``settle_unknown_admissions``.
     """
     try:
         from gateway import restart_journal as journal
@@ -868,7 +953,8 @@ def _force_epoch(restart_id: str) -> Optional[dict]:
         for record in journal.records():
             if (record.get("kind") == "force" and record.get("restart_id") == restart_id
                     and record.get("epoch") is not None):
-                found = {"epoch": record.get("epoch"), "at": record.get("at")}
+                found = {"epoch": record.get("epoch"), "epochs": record.get("epochs"),
+                         "launch_profile": record.get("launch_profile"), "at": record.get("at")}
     except Exception:
         logger.debug("resume settle: journal read failed", exc_info=True)
         return None
@@ -876,24 +962,35 @@ def _force_epoch(restart_id: str) -> Optional[dict]:
 
 
 def unknown_admission_eligible(row: Any, force: Optional[dict], *, now: float,
-                               window: float) -> bool:
-    """Whether *row* (an ``unknown`` admission) may be settled for this restart (§7.2 Change 2).
+                               window: float, profile_id: Optional[str] = None) -> bool:
+    """Whether *row* (an ``unknown`` admission on *profile_id*'s store) may be settled (§7.2 Change 2).
 
-    All three must hold, and anything else leaves the row ``unknown`` for a person:
+    All of these must hold, and anything else leaves the row ``unknown`` for a person:
 
-    * its ``owner_epoch`` is the epoch of the instance that stopped — the epoch the ``force``
-      journal line recorded (the boot already bumped this store's epoch, so the row's own epoch is
-      necessarily the stopped instance's);
+    * *profile_id* names a profile the stopping process served, and the row's ``owner_epoch`` is the
+      epoch that process recorded FOR THAT STORE (``force["epochs"][profile_id]``) — epochs are per
+      profile home, so a stale row on another store cannot be resurrected just because its epoch
+      happens to equal the launch profile's;
     * the journal has a ``force`` line carrying THIS restart's id (a missing journal, or a line for
       another restart, settles nothing);
     * the stop is fresh: the force line is inside the auto-continue freshness window, so a boot that
       happens days after a crash loop does not resurrect a conversation nobody remembers.
+
+    A row whose store cannot be attributed is never eligible: an unnamed profile, or a legacy force
+    line that records only the launch epoch and does not name the profile it belongs to, refuses.
     """
-    if force is None:
+    if force is None or profile_id is None:
         return False
-    epoch = force.get("epoch")
     at = force.get("at")
-    if epoch is None or at is None:
+    if at is None:
+        return False
+    epochs = force.get("epochs")
+    if isinstance(epochs, dict):
+        epoch = epochs.get(str(profile_id))
+    else:
+        # A line from before the per-profile map: it can only speak for the profile it names.
+        epoch = force.get("epoch") if force.get("launch_profile") == str(profile_id) else None
+    if epoch is None:
         return False
     if getattr(row, "owner_epoch", None) != epoch:
         return False
@@ -937,7 +1034,8 @@ async def settle_unknown_admissions(runner, restart_id: Optional[str], *, now: O
                            authority.profile_id, exc, exc_info=True)
             continue
         for row in rows:
-            if not unknown_admission_eligible(row, force, now=now, window=window):
+            if not unknown_admission_eligible(row, force, now=now, window=window,
+                                              profile_id=authority.profile_id):
                 skipped[row.admission_id] = "not attributable to this restart"
                 continue
             entry = _session_entry(runner, row.target_session_id, "")
@@ -958,7 +1056,12 @@ async def settle_unknown_admissions(runner, restart_id: Optional[str], *, now: O
                                exc_info=not isinstance(exc, AuthorityRefusal))
                 skipped[row.admission_id] = f"resolve refused: {type(exc).__name__}"
                 continue
-            await _schedule_one_resume_turn(runner, entry)
+            if not await _schedule_one_resume_turn(runner, entry):
+                # The row is already terminal; a turn that could not be admitted leaves the marker
+                # for the reconnect path, and the caller must see that rather than a silent settle.
+                skipped[row.admission_id] = "settled, but no resume turn was scheduled"
+                settled.append(row.admission_id)
+                continue
             settled.append(row.admission_id)
     if settled:
         logger.info("restart: settled %d unknown admission(s) for %s: %s",

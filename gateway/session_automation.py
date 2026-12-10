@@ -956,18 +956,20 @@ def route_wake_identity(runner, source, producer, request_id=None) -> str:
 
 
 async def admit_route_wake(runner, adapter, source, text, producer, metadata=None, *, request_id=None, replay=None,
-                           heartbeat_session_id=None):
+                           heartbeat_session_id=None, authority=None):
     """Commit a producer wake (Kanban push wake, /loop tick) for ``source``'s route into the
     authority FIFO, like heartbeats and process completions, instead of a classic turn that
     interrupts or races the admitted one. ``False`` when no authority serves the scope or the
     route holds no committed human turn to borrow provenance from: the caller keeps the adapter
     path (nothing is queued there either). Raises ``AuthorityRefusal`` on a refusal. A producer
     that names its own ``request_id`` (a plugin card's id) gets the admission's replay dedupe and
-    reads created-versus-existing from the ``AdmissionReplay`` it passes as ``replay``."""
+    reads created-versus-existing from the ``AdmissionReplay`` it passes as ``replay``.
+    ``authority`` names the serving authority when the caller already resolved it (a boot sweep
+    acting for a specific profile's session); otherwise the active runtime scope's answers."""
     from gateway.session_authorities import active_authority
     from gateway.session_local_recovery import restore_completion_route
     from gateway.session_detached import detached_live, detached_route_of, route_entry
-    authority = active_authority(runner)
+    authority = authority if authority is not None else active_authority(runner)
     key = runner._session_key_for_source(source)
     restore_completion_route(runner, key)  # a closed local session boot left unrestored has no store entry yet
     entry = route_entry(authority, key) if authority is not None else None

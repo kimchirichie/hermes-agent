@@ -206,7 +206,7 @@ RECORD_NAME = "voice_last_session.json"
 # One write per profile per minute: a talkative session touches on every turn, and this file only
 # needs to be accurate to the minute for a 12 h age bound.
 RECORD_THROTTLE_S = 60.0
-_record_written_at: dict[str, float] = {}
+_record_written_at: dict[str, tuple[float, str]] = {}
 
 
 def _profile_of(session_key: Any) -> Optional[str]:
@@ -265,17 +265,21 @@ def stamp_last_session(session_id: Any = "", session_key: Any = "", *, now: Opti
     keys = _keys(session_id, session_key)
     if not keys:
         return False
-    profile = _profile_of(session_key)
+    profile = _profile_of(session_key) or "default"
     home = profile_home(profile)
     if home is None:
         return False
     stamp = time.time() if now is None else float(now)
     window = RECORD_THROTTLE_S if throttle is None else float(throttle)
+    # Throttled per profile for a REPEATED stamp of the same session (a talkative voice session must
+    # not pay for a write per turn). A different session always writes: otherwise a second voice
+    # session within the window would leave the older conversation's record in place, and the stop
+    # would resume the wrong one.
+    last = _record_written_at.get(profile)
+    if window > 0 and last is not None and stamp - last[0] < window and last[1] == keys[-1]:
+        return False
     with _lock:
-        last = _record_written_at.get(profile)
-        if window > 0 and last is not None and stamp - last < window:
-            return False
-        _record_written_at[profile] = stamp
+        _record_written_at[profile] = (stamp, keys[-1])
     payload = {
         "profile": profile,
         "session_key": str(session_key or "").strip(),
