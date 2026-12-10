@@ -21,6 +21,13 @@ def task_model(task, config) -> tuple[str, bool]:
 
     if task.model_override:
         return task.model_override, False
+    # ``kanban.worker_model``: the model THIS profile's cards run on when the card does not pin
+    # its own ``--model``. It exists so a profile's interactive sessions can stay on one model
+    # while its cards run on a cheaper or local one, without a stamp on every card and without a
+    # sweeper polling the board (Rick, 2026-12-10). Unset, empty or non-string = today's behavior.
+    pinned = _dispatch_model(config)
+    if pinned:
+        return pinned, False
     block = config.get('model')
     if isinstance(block, str) and block.strip():
         return block.strip(), False
@@ -43,6 +50,16 @@ def task_model(task, config) -> tuple[str, bool]:
         return '', False
     model = '' if entry else get_default_model_for_provider(identity)
     return model, not model and not get_fallback_chain(config)
+
+
+def _dispatch_model(config) -> str:
+    """``kanban.worker_model`` for a profile config: the model its cards run on when a card pins
+    none. Empty when unset, so every caller keeps the old fallback chain (``model.default``)."""
+    block = config.get('kanban') if isinstance(config, dict) or hasattr(config, 'get') else None
+    if not isinstance(block, dict):
+        return ''
+    value = block.get('worker_model')
+    return value.strip() if isinstance(value, str) and value.strip() else ''
 
 
 def _turn_provider(held, identity) -> str:
