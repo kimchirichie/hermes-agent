@@ -179,10 +179,10 @@ def test_acceptance_runs_gh_as_the_assignee_profile(tmp_path, monkeypatch):
 
 
 @pytest.mark.platforms("posix")
-def test_assignee_without_own_gh_login_never_falls_through_to_ambient_login(tmp_path, monkeypatch):
-    """An assignee profile with no GH_TOKEN/GH_CONFIG_DIR of its own must not inherit the
-    launch user's ~/.config/gh (HOME/XDG_CONFIG_HOME stay the launch process's): gh is pinned
-    to a profile-owned config dir, its 'not logged in' exit is classified `auth` naming the profile."""
+def test_assignee_without_own_gh_login_reads_as_the_host_login_and_says_so(tmp_path, monkeypatch):
+    """t_f8543017: a profile that has never been given a GitHub identity must not make its
+    cards unclosable. gh is not pinned to a config dir that does not exist; the host's own
+    login answers, and the receipt records ``login: host`` so the read is never silent (#122689)."""
     launch_home = tmp_path / "home"
     launch_home.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(launch_home))
@@ -197,7 +197,7 @@ def test_assignee_without_own_gh_login_never_falls_through_to_ambient_login(tmp_
     shim = tmp_path / "bin"
     shim.mkdir()
     gh = shim / "gh"
-    # Real gh: GH_CONFIG_DIR wins; a config dir without hosts.yml means "not logged in" (exit 4).
+    # A host login that works: the shim answers as a logged-in gh would.
     gh.write_text(f"#!{sys.executable}\nimport json, os, pathlib, sys\n"
                   f"pathlib.Path({str(env_dump)!r}).write_text(json.dumps(dict(os.environ)), encoding='utf-8')\n"
                   "if 'GH_CONFIG_DIR' in os.environ and not os.path.exists(os.environ['GH_CONFIG_DIR']):\n"
@@ -212,10 +212,13 @@ def test_assignee_without_own_gh_login_never_falls_through_to_ambient_login(tmp_
                                     metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
         receipt = json.loads(conn.execute(
             "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0])
+    # The repository is invisible to this login: still an honest auth refusal, naming it.
     assert receipt["classification"] == "auth"
-    assert "'b'" in receipt["detail"] and "no login" in receipt["detail"]
+    assert receipt["login"] == "host"
+    assert "'b'" in receipt["detail"] and "host gh login" in receipt["detail"]
     captured = json.loads(env_dump.read_text(encoding="utf-8-sig"))
-    assert captured["GH_CONFIG_DIR"] == str(assignee_home / "gh")
+    # Not pinned to the profile's (nonexistent) config dir: the host login is what answers.
+    assert captured.get("GH_CONFIG_DIR") == "/nonexistent/launch/gh"
     assert "GH_TOKEN" not in captured and "GITHUB_TOKEN" not in captured
 
 
@@ -248,11 +251,12 @@ def test_gh_env_carries_only_gh_credentials_not_the_whole_profile_scope(tmp_path
 
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("token_key", ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"])
-def test_enterprise_only_profile_still_gets_the_fail_closed_pin(tmp_path, monkeypatch, token_key):
+def test_enterprise_only_profile_keeps_enterprise_keys_out_and_reads_as_the_host(tmp_path, monkeypatch, token_key):
     """Every acceptance call targets github.com, where gh ignores the enterprise token vars and
-    GH_HOST. A profile holding only an enterprise login therefore has no github.com login: it
-    must get the pin, not fall through to the launcher's ~/.config/gh/hosts.yml (#134669)."""
-    from hermes_cli.kanban_pr_acceptance import _gh_env
+    GH_HOST, so a profile holding only an enterprise login has no github.com login of its own:
+    the enterprise keys must not survive, and the host login answers — stamped ``login: host``
+    (t_f8543017). Pinning a config dir that does not exist only made such cards unclosable."""
+    from hermes_cli.kanban_pr_acceptance import _gh_env, _gh_login
 
     launch_home = tmp_path / "home"
     launch_home.mkdir(parents=True)
@@ -265,16 +269,17 @@ def test_enterprise_only_profile_still_gets_the_fail_closed_pin(tmp_path, monkey
     env = _gh_env(str(assignee_home)) or {}
     assert env.get("GH_TOKEN") != "launch-token"
     assert token_key not in env and "GH_HOST" not in env
-    assert env["GH_CONFIG_DIR"] == str(assignee_home / "gh")
+    assert env.get("GH_CONFIG_DIR") != str(assignee_home / "gh")
+    assert _gh_login(str(assignee_home)) == "host"
 
 
 @pytest.mark.platforms("posix")
 def test_gh_env_drops_ambient_enterprise_login_on_loginless_profile(tmp_path, monkeypatch):
     """#134669 follow-up: the enterprise login keys are on no strip list, so an ambient
-    GHE token (the launcher's) surviving into a routed profile with no gh login of its
-    own would satisfy the fail-closed check and run gh as the launcher — the #122689
-    identity leak for GitHub Enterprise. The trio must be dropped, and the pin must fire."""
-    from hermes_cli.kanban_pr_acceptance import _gh_env
+    GHE token (the launcher's) surviving into a routed profile with no gh login of its own
+    would satisfy the login check and run gh as the launcher — the #122689 identity leak for
+    GitHub Enterprise. The trio must be dropped, and the read falls to the host login."""
+    from hermes_cli.kanban_pr_acceptance import _gh_env, _gh_login
 
     launch_home = tmp_path / "home"
     launch_home.mkdir(parents=True)
@@ -290,8 +295,8 @@ def test_gh_env_drops_ambient_enterprise_login_on_loginless_profile(tmp_path, mo
     env = _gh_env(str(assignee_home)) or {}
     assert "GH_HOST" not in env and "GH_ENTERPRISE_TOKEN" not in env
     assert "GITHUB_ENTERPRISE_TOKEN" not in env
-    # No login of its own survived, so the fail-closed pin fires instead of a fall-through.
-    assert env["GH_CONFIG_DIR"] == str(assignee_home / "gh")
+    # No login of its own: the host login answers, and the receipt records that.
+    assert _gh_login(str(assignee_home)) == "host"
 
 
 @pytest.mark.platforms("posix")
@@ -310,7 +315,7 @@ def test_gh_env_keeps_the_assignee_profiles_own_proxy(tmp_path, monkeypatch):
 
     env = _gh_env(str(assignee_home)) or {}
     assert env["HTTPS_PROXY"] == "http://corp-proxy:3128" and env["NO_PROXY"] == "localhost"
-    assert env["GH_CONFIG_DIR"] == str(assignee_home / "gh")
+    assert env.get("GH_CONFIG_DIR") != str(assignee_home / "gh")
 
 
 @pytest.mark.platforms("posix")
@@ -330,7 +335,7 @@ def test_gh_env_empty_transport_var_in_assignee_env_clears_the_inherited_one(tmp
 
     env = _gh_env(str(assignee_home)) or {}
     assert env["HTTPS_PROXY"] == "http://corp-proxy:3128" and env["NO_PROXY"] == ""
-    assert "GH_TOKEN" not in env and env["GH_CONFIG_DIR"] == str(assignee_home / "gh")
+    assert "GH_TOKEN" not in env and env.get("GH_CONFIG_DIR") != str(assignee_home / "gh")
 
 
 def test_assigned_card_with_unresolvable_profile_is_auth_not_ambient(tmp_path, monkeypatch):
