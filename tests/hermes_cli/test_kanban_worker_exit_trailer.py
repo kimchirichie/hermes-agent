@@ -70,7 +70,11 @@ def test_fresh_process_sweep_books_the_logged_exit_code(kanban_home, rc, event, 
         task = kb.get_task(conn, tid)
         assert ev["kind"] == event
         assert "not alive" not in (run["error"] or "")
-        assert task.status == "ready"
+        if rc == kb.KANBAN_RATE_LIMIT_EXIT_CODE:
+            assert task.status == "scheduled"
+            assert task.scheduled_until is not None
+        else:
+            assert task.status == "ready"
         assert task.consecutive_failures == (1 if failure_counted else 0)
         # The decoded rc lands in the run row so quota (75) vs crash stays tellable after
         # the fact even though the worker_output tail is trimmed (#113611).

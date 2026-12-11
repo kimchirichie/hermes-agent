@@ -73,6 +73,85 @@ TERMINAL_WORKER_REAP_GRACE_SECONDS = 120
 # wall, burning a worker slot every tick for hours. Overridable via
 # ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``.
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
+MAX_RATE_LIMIT_BACKOFF_SECONDS = 7200      # 2 hours cap for exponential backoff
+MAX_RATE_LIMIT_RESET_SECONDS = 7 * 86400   # 7 days cap for parsed provider reset hints
+RATE_LIMIT_RESET_BUFFER_SECONDS = 30       # wake slightly after exact reset second
+
+_RATE_LIMIT_CONTEXT_RE = re.compile(
+    r"(?:rate[\s_-]?limit|429|quota|pool_parked|resets?\s+(?:in|at)|retry[-_\s]?after)",
+    re.IGNORECASE,
+)
+_RESET_SECONDS_RE = re.compile(r"\bresets?\s+in\s+(\d+)\s*s(?:ec(?:ond)?s?)?\b", re.IGNORECASE)
+_RETRY_AFTER_RE = re.compile(r"\bretry[-_\s]?after\s*[:=]?\s*(\d+)\s*s?\b", re.IGNORECASE)
+_RESET_HUM_RE = re.compile(
+    r"\b(?:resets?\s+in|in)\s+(?:(\d+)\s*d\s*)?(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\b)?",
+    re.IGNORECASE,
+)
+
+
+def parse_rate_limit_reset_seconds(text: Optional[str]) -> Optional[int]:
+    """Extract a provider reset duration in seconds from rate-limit worker output.
+
+    Recognises LiteLLM/Dario ``resets in <N>s``, human windows like
+    ``(in 46h 49m)`` / ``resets in 2h 15m`` (only when rate-limit context is
+    present), and HTTP ``Retry-After: <N>``. Returns a buffered, bounded
+    duration or ``None`` when no reset hint is found.
+    """
+    if not text or not _RATE_LIMIT_CONTEXT_RE.search(text):
+        return None
+    seconds: Optional[int] = None
+    m = _RESET_SECONDS_RE.search(text)
+    if m:
+        seconds = int(m.group(1))
+    else:
+        m = _RETRY_AFTER_RE.search(text)
+        if m:
+            seconds = int(m.group(1))
+        else:
+            for hm in _RESET_HUM_RE.finditer(text):
+                d_s, h_s, m_s = hm.groups()
+                if d_s or h_s or m_s:
+                    seconds = int(d_s or 0) * 86400 + int(h_s or 0) * 3600 + int(m_s or 0) * 60
+                    break
+    if seconds is None or seconds <= 0:
+        return None
+    return min(seconds + RATE_LIMIT_RESET_BUFFER_SECONDS, MAX_RATE_LIMIT_RESET_SECONDS)
+
+
+def _rate_limit_streak(conn: sqlite3.Connection, task_id: str) -> int:
+    """Count consecutive trailing ``rate_limited`` ended runs on ``task_id``."""
+    rows = conn.execute(
+        "SELECT outcome FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL "
+        "ORDER BY id DESC LIMIT 16",
+        (task_id,),
+    ).fetchall()
+    streak = 0
+    for row in rows:
+        if row["outcome"] == "rate_limited":
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def compute_rate_limit_delay_seconds(
+    base_cooldown: int, streak: int, worker_output: Optional[str],
+) -> tuple[int, str]:
+    """Return ``(delay_seconds, source)`` for a rate-limited worker requeue.
+
+    ``base_cooldown <= 0`` disables parking (returns ``(0, "disabled")``).
+    Otherwise a parsed provider reset hint wins (floored at ``base_cooldown``),
+    falling back to ``base_cooldown * 3**(streak - 1)`` capped at
+    ``MAX_RATE_LIMIT_BACKOFF_SECONDS`` (5m -> 15m -> 45m -> 2h).
+    """
+    if base_cooldown <= 0:
+        return 0, "disabled"
+    parsed = parse_rate_limit_reset_seconds(worker_output)
+    if parsed is not None:
+        return max(parsed, base_cooldown), "provider_reset"
+    exponent = max(0, streak - 1)
+    delay = min(base_cooldown * (3 ** exponent), MAX_RATE_LIMIT_BACKOFF_SECONDS)
+    return delay, "exponential_backoff"
 
 
 @dataclass
@@ -1283,12 +1362,28 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             _preflight_attempt(conn, row, pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
+            next_status = retry_status
+            scheduled_until: Optional[int] = None
+            if dead.rate_limited:
+                rl_output = _run_worker_output(
+                    row["id"], _kb._row_get(row, "current_run_id"), conn=conn, board=board,
+                )
+                base_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
+                streak = _rate_limit_streak(conn, row["id"]) + 1
+                delay, delay_source = compute_rate_limit_delay_seconds(base_cooldown, streak, rl_output)
+                if delay > 0:
+                    scheduled_until = int(time.time()) + delay
+                    next_status = "scheduled"
+                    dead.event_payload["scheduled_until"] = scheduled_until
+                    dead.event_payload["backoff_seconds"] = delay
+                    dead.event_payload["backoff_source"] = delay_source
+                    dead.event_payload["rate_limit_streak"] = streak
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
+                "UPDATE tasks SET status = ?, scheduled_until = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
-                (retry_status, row["id"], pid, row["claim_lock"]),
+                (next_status, scheduled_until, row["id"], pid, row["claim_lock"]),
             )
             if cur.rowcount != 1:
                 continue
