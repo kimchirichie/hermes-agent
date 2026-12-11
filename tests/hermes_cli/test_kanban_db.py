@@ -343,13 +343,19 @@ def test_rate_limit_exit_requeues_without_counting_failure(
             assert tid in rl
 
             task = kb.get_task(conn, tid)
-            assert task.status == "ready", (
-                f"hit {i}: should requeue ready, got {task.status}"
+            assert task.status == "scheduled", (
+                f"hit {i}: should park scheduled with backoff, got {task.status}"
             )
+            assert task.scheduled_until is not None
             assert task.consecutive_failures == 0, (
                 f"hit {i}: rate-limit must not count a failure, "
                 f"got {task.consecutive_failures}"
             )
+            # Wake the scheduled park before simulating the next hit, except
+            # on the last iteration where we inspect the stamped error below.
+            if i < 5:
+                assert kb.wake_due_scheduled(conn, task.scheduled_until) == 1
+                assert kb.get_task(conn, tid).status == "ready"
 
         # Last failure error stamped so the respawn guard recognizes the
         # quota wall.
