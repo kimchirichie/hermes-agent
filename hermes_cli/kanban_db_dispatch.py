@@ -62,6 +62,75 @@ KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS = 30
 # (two default dispatch ticks).
 TERMINAL_WORKER_REAP_GRACE_SECONDS = 120
 
+MAX_RATE_LIMIT_RESET_SECONDS = 7 * 86400   # 7 days cap for parsed provider reset hints
+RATE_LIMIT_RESET_BUFFER_SECONDS = 30       # wake slightly after exact reset second
+
+_RATE_LIMIT_CONTEXT_RE = re.compile(
+    r"(?:rate[\s_-]?limit|429|quota|pool_parked|resets?\s+(?:in|at)|retry[-_\s]?after)",
+    re.IGNORECASE,
+)
+_RESET_SECONDS_RE = re.compile(r"\bresets?\s+in\s+(\d+)\s*s(?:ec(?:ond)?s?)?\b", re.IGNORECASE)
+_RETRY_AFTER_RE = re.compile(r"\bretry[-_\s]?after\s*[:=]?\s*(\d+)\s*s?\b", re.IGNORECASE)
+_RESET_HUM_RE = re.compile(
+    r"\b(?:resets?\s+in|in)\s+(?:(\d+)\s*d\s*)?(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\b)?",
+    re.IGNORECASE,
+)
+
+
+def parse_rate_limit_reset_seconds(text: Optional[str]) -> Optional[int]:
+    """Extract a provider reset duration in seconds from rate-limit worker output.
+
+    Recognises LiteLLM/Dario ``resets in <N>s``, human windows like
+    ``(in 46h 49m)`` / ``resets in 2h 15m`` (only when rate-limit context is
+    present), and HTTP ``Retry-After: <N>``. Returns a buffered, bounded
+    duration or ``None`` when no reset hint is found.
+    """
+    if not text or not _RATE_LIMIT_CONTEXT_RE.search(text):
+        return None
+    seconds: Optional[int] = None
+    m = _RESET_SECONDS_RE.search(text)
+    if m:
+        seconds = int(m.group(1))
+    else:
+        m = _RETRY_AFTER_RE.search(text)
+        if m:
+            seconds = int(m.group(1))
+        else:
+            for hm in _RESET_HUM_RE.finditer(text):
+                d_s, h_s, m_s = hm.groups()
+                if d_s or h_s or m_s:
+                    seconds = int(d_s or 0) * 86400 + int(h_s or 0) * 3600 + int(m_s or 0) * 60
+                    break
+    if seconds is None or seconds <= 0:
+        return None
+    return min(seconds + RATE_LIMIT_RESET_BUFFER_SECONDS, MAX_RATE_LIMIT_RESET_SECONDS)
+
+
+def _relative_quota_park(conn, row, dead) -> Optional[int]:
+    """Only supplement the release guard for a current attempt's relative reset hint.
+
+    Absolute resets, transient failures and unhinted backoff stay with the route-aware guard.
+    Never restart a stale countdown from a previous worker's shared log.
+    """
+    from hermes_cli.kanban_db_respawn_guard import _is_temporary_failure, _run_worker_result
+
+    cooldown = _kb._resolve_rate_limit_cooldown_seconds()
+    run_id = _kb._row_get(row, "current_run_id")
+    if cooldown <= 0 or run_id is None or "quota_resets_at" in dead.event_payload:
+        return None
+    payload, at, _ = _run_worker_result(conn, row["id"], run_id)
+    if at is None or any(payload.get(k) is not None for k in ("failure_resets_at", "resets_at", "quota_resets_at")):
+        return None
+    text = _kb._lossy_text(payload.get("last_output") or "")
+    if _is_temporary_failure(payload.get("failure_reason"), [text]):
+        return None
+    duration = parse_rate_limit_reset_seconds(text)
+    if duration is None:
+        return None
+    deadline = int(at) + max(cooldown, duration)
+    return deadline if deadline > time.time() else None
+
+
 @dataclass
 class DispatchResult:
     """Outcome of a single ``dispatch`` pass.
@@ -1268,12 +1337,21 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             _preflight_attempt(conn, row, pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
+            next_status = retry_status
+            scheduled_until: Optional[int] = None
+            if dead.rate_limited:
+                scheduled_until = _relative_quota_park(conn, row, dead)
+                if scheduled_until is not None:
+                    next_status = "scheduled"
+                    dead.event_payload["scheduled_until"] = scheduled_until
+                    dead.event_payload["backoff_seconds"] = scheduled_until - int(time.time())
+                    dead.event_payload["backoff_source"] = "provider_reset"
             cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
+                "UPDATE tasks SET status = ?, scheduled_until = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
-                (retry_status, row["id"], pid, row["claim_lock"]),
+                (next_status, scheduled_until, row["id"], pid, row["claim_lock"]),
             )
             if cur.rowcount != 1:
                 continue
