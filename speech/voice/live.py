@@ -97,6 +97,9 @@ GPT_LIVE_VOICES = (
     "bossa", "tempo", "beacon", "delta", "cinder",
 )
 
+_voice_section = voice_section
+
+
 def _gpt_live_block(voice: dict[str, Any]) -> dict[str, Any]:
     section = voice.get("gpt_live")
     return section if isinstance(section, dict) else {}
@@ -108,7 +111,7 @@ def live_engines(voice: Optional[dict[str, Any]] = None) -> list[dict[str, str]]
     Each entry overrides the shared ``gpt_live`` block (model, voice, base_url, instructions_file),
     so the credential and anything an entry leaves out stay shared. No entries means one plain engine.
     """
-    engines = _gpt_live_block(voice if voice is not None else voice_section()).get("engines")
+    engines = _gpt_live_block(voice if voice is not None else _voice_section()).get("engines")
     if not isinstance(engines, dict):
         return []
     return [{"id": str(key), "label": str((entry or {}).get("label") or key)}
@@ -120,7 +123,7 @@ _PRESET_KEYS = {"elevenlabs": "ELEVENLABS_API_KEY", "groq": "GROQ_API_KEY", "mis
 
 def chained_presets(voice: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
     """The named speech-to-text + text-to-speech pairs a profile offers (``voice.chained_presets``), in order."""
-    presets = (voice if voice is not None else voice_section()).get("chained_presets")
+    presets = (voice if voice is not None else _voice_section()).get("chained_presets")
     if not isinstance(presets, dict):
         return []
     return [{"id": str(key), "label": str((entry or {}).get("label") or key), **entry}
@@ -128,7 +131,7 @@ def chained_presets(voice: Optional[dict[str, Any]] = None) -> list[dict[str, An
 
 
 def selected_chained_preset(voice: Optional[dict[str, Any]] = None) -> Optional[str]:
-    voice = voice if voice is not None else voice_section()
+    voice = voice if voice is not None else _voice_section()
     ids = [preset["id"] for preset in chained_presets(voice)]
     chosen = str(voice.get("chained_preset") or "").strip()
     return chosen if chosen in ids else (ids[0] if ids else None)
@@ -154,7 +157,7 @@ def chained_rows(voice: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]
 
 def selected_live_engine(voice: Optional[dict[str, Any]] = None) -> Optional[str]:
     """The engine ``voice.gpt_live.engine`` names, else the first one; ``None`` when none are configured."""
-    voice = voice if voice is not None else voice_section()
+    voice = voice if voice is not None else _voice_section()
     ids = [engine["id"] for engine in live_engines(voice)]
     if not ids:
         return None
@@ -163,7 +166,7 @@ def selected_live_engine(voice: Optional[dict[str, Any]] = None) -> Optional[str
 
 
 def _live_section(voice: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    voice = voice if voice is not None else voice_section()
+    voice = voice if voice is not None else _voice_section()
     block = _gpt_live_block(voice)
     engine = selected_live_engine(voice)
     if engine is None:
@@ -317,7 +320,8 @@ class _Credentials:
 def _resolve_credentials(live: dict[str, Any], *, read_only: bool = False) -> _Credentials:
     """Every credential under ``voice.gpt_live.auth`` (``speech.voice.live_auth``), and the ones to
     try in order. ``read_only`` (status) never refreshes or adopts a sign-in.
-    A custom ``voice.gpt_live.base_url`` bypasses subscriptions and routes directly."""
+    A custom ``voice.gpt_live.base_url`` bypasses subscriptions and routes directly
+    using only ``voice.gpt_live.api_key`` (never leaking OPENAI_API_KEY to a custom host)."""
     base_url = str(live.get("base_url") or DEFAULT_LIVE_BASE_URL).strip().rstrip("/")
     if _is_custom_endpoint(base_url):
         explicit = str(live.get("api_key") or "").strip()
@@ -348,7 +352,7 @@ def _chatgpt_voice(live: dict[str, Any]) -> str:
 def live_instructions(live: Optional[dict[str, Any]] = None, voice: Optional[dict[str, Any]] = None) -> str:
     """The live persona plus the user's ``voice.instructions`` (every voice conversation) and
     ``voice.gpt_live.instructions_file`` / ``voice.gpt_live.instructions`` (this mode only)."""
-    voice = voice if voice is not None else voice_section()
+    voice = voice if voice is not None else _voice_section()
     live = live if live is not None else _live_section(voice)
     extra = ""
     file_path = str(live.get("instructions_file") or "").strip()
@@ -363,12 +367,16 @@ def live_instructions(live: Optional[dict[str, Any]] = None, voice: Optional[dic
 def gpt_live_status(voice: dict[str, Any]) -> dict[str, Any]:
     """Non-secret readiness of the GPT-Live engine for this profile. Never returns a credential."""
     live = _live_section(voice)
+    base_url = str(live.get("base_url") or DEFAULT_LIVE_BASE_URL).strip().rstrip("/")
     creds = _resolve_credentials(live, read_only=True)
     first = creds.candidates[0].kind if creds.candidates else None
     subscription = first == live_auth.KIND_SUBSCRIPTION
+    status = live_auth.access_status(ACCESS, creds.preference, creds.sign_in, creds.key, NO_CREDENTIAL_REASON,
+                                     creds.nous.credential)
+    if _is_custom_endpoint(base_url):
+        status = {**status, "available": True, "reason": None}
     return {
-        **live_auth.access_status(ACCESS, creds.preference, creds.sign_in, creds.key, NO_CREDENTIAL_REASON,
-                                  creds.nous.credential),
+        **status,
         # "refresh": an expired Nous login the next call refreshes; "ready": a verified one.
         "nous_login": ("refresh" if creds.nous.refresh else "ready") if creds.nous.credential else None,
         "engine": selected_live_engine(voice),
@@ -395,10 +403,17 @@ def _voice_param(live: dict[str, Any]) -> Any:
     return {"id": voice} if voice.startswith("voice_") else voice
 
 
+def resolve_gpt_live_status(voice: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Legacy single-engine readiness helper; keeps ``engines`` as the named GPT-Live server list."""
+    voice = voice if voice is not None else _voice_section()
+    status = gpt_live_status(voice)
+    return {**status, "engines": live_engines(voice)}
+
+
 def build_session_config(history: Optional[list] = None, kind: Optional[str] = None) -> dict[str, Any]:
     """The ``session`` object for ``POST /v1/live/sessions`` on a credential of *kind* (client
     delegation, WebRTC — the transport negotiates the audio format, so none is set)."""
-    voice = voice_section()
+    voice = _voice_section()
     live = _live_section(voice)
     config: dict[str, Any] = {
         "model": live_model(live, kind),
