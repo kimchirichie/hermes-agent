@@ -5,7 +5,7 @@ Read each area's auto-loaded `AGENTS.md` before editing. `scripts/check`: 12k ch
 
 **Never give up on the right solution.**
 
-**Branch:** work in place on `main-rick`, not `main` (stale upstream copy); never push to `origin` (NousResearch), push to `fork`. No worktrees; diff against `main-rick`.
+**Branch policy (Rick's invariant):** Exactly two branches exist locally and on `fork` - `main` (upstream mirror) and `main-rick` (active branch) - nothing else, ever. Always work in place on `main-rick` with zero git worktrees, never leave feature/`wt/`/backup branches locally or on `fork`, never push to `origin` (NousResearch), push to `fork`, diff against `main-rick`, and always keep `main-rick` rebased onto the latest upstream stable release tag.
 
 ## Design and review rules
 
