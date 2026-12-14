@@ -1975,4 +1975,54 @@ describe('Words the voice answered itself never join the next request', () => {
       'Also email it to Sam.'
     ])
   })
+
+  it('keeps waiting past 15s for slow Bot Chat turns and passes truncated bullets as silent context', async () => {
+    const turn: { reply: null | VoiceReply } = { reply: null }
+    const hook = renderHook(
+      ({ busy }: { busy: boolean }) =>
+        useVoiceLiveConversation({
+          busy,
+          consumePendingResponse: () => {
+            turn.reply = null
+          },
+          enabled: true,
+          onSubmit: vi.fn(),
+          pendingResponse: () => turn.reply,
+          seedHistory: () => []
+        }),
+      { initialProps: { busy: false } }
+    )
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    const session = transport.sessions.at(-1)!
+    const handlers = transport.handlers.at(-1)!
+
+    act(() => {
+      handlers.onDelegation('d_bot', [
+        { endMs: 1, speaker: 'user' as const, startMs: 0, text: 'investigate why the standup failed' }
+      ])
+    })
+
+    // Simulate a 31s multi-tool Bot Chat turn where composer busy stays false
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(31_000)
+    })
+    expect(session.think).not.toHaveBeenCalledWith('d_bot', expect.stringContaining('no result to say'))
+
+    turn.reply = voiceReply(false, [
+      'a_bot',
+      'Found it, and it is not a failure.\n\n- All four GM cards ran and completed.\n- Each one said NEEDS RICK none.'
+    ])
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000)
+    })
+
+    expect(session.speak).toHaveBeenCalledWith('d_bot', expect.stringContaining('Found it, and it is not a failure.'))
+    expect(session.think).toHaveBeenCalledWith(
+      'd_bot',
+      expect.stringContaining('Each one said NEEDS RICK none')
+    )
+  })
 })

@@ -46,8 +46,10 @@ import { answeredByVoice, delegationPrompt, delegationTurn, requestKey } from '.
 import { micError } from './use-mic-recorder'
 import type { ConversationStatus } from './use-voice-conversation'
 
-/** How long an accepted delegation may sit before the gateway shows the turn running. */
-const SUBMIT_SETTLE_GRACE_MS = 15_000
+/** How long an accepted delegation may sit before the gateway shows the turn running.
+ *  Bot Chat (`platform=local`) multi-tool turns often run 25-45s before returning, so 15s
+ *  dropped real replies and emitted a false "no result to say" finished note. */
+const SUBMIT_SETTLE_GRACE_MS = 90_000
 // How often a waiting request's admission receipt may be read while nothing runs.
 const RECEIPT_CHECK_MS = 2_000
 const IDLE_SETTLE_MS = 1_500
@@ -1439,9 +1441,16 @@ export function useVoiceLiveConversation({
       const final = !response.pending && (over || !busyRef.current)
 
       // The voice may be asked how it is going before it says the answer: from now on it is done.
+      // When the spoken reply is truncated (e.g. bulleted list cut after item 1), also stash the
+      // full sanitized answer as silent thinking context so follow-ups are answered without guessing.
       if (final && doneNotedRef.current !== delegationId) {
         doneNotedRef.current = delegationId
-        session.think(delegationId, voiceFinishedNote(response.text, false))
+        const fullClean = sanitizeTextForSpeech(response.text)
+        const cappedFinal = capSpokenReply(response.text, { streaming: false })
+        const noteText = cappedFinal.cut
+          ? `${voiceFinishedNote(response.text, false)} Full answer context (do not read aloud unless asked): ${fullClean}`
+          : voiceFinishedNote(response.text, false)
+        session.think(delegationId, noteText)
       }
 
       // A long answer: its start is spoken, the rest stays in the chat (closed by wrapUp below).
