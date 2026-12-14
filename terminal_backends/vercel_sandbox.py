@@ -26,7 +26,7 @@ from agent.secret_scope import (build_profile_secret_scope, get_secret_str, rese
                                 set_multiplex_context)
 from hermes_cli.config_defaults import DEFAULT_VERCEL_IMAGE
 from hermes_cli.env_loader import hydrate_profile_secret_sources
-from hermes_constants import get_default_hermes_root, get_hermes_home, hermes_home_key
+from hermes_constants import get_default_hermes_root, get_hermes_home, hermes_home_key, profile_name_for_home
 from terminal_backends.environment import BaseEnvironment, _update_json_store
 from terminal_backends.environment_output import _ThreadedProcessHandle
 from terminal_backends.file_sync import FileSyncManager, iter_sync_files, quoted_rm_command
@@ -47,6 +47,12 @@ _VERCEL_MB_PER_VCPU = 2048
 # "1 or an even number of vCPUs between 2 and 32": https://vercel.com/docs/sandbox/pricing#active-cpu
 _VERCEL_MAX_VCPUS = 32
 _TOKEN_VARS = ("VERCEL_TOKEN", "VERCEL_PROJECT_ID", "VERCEL_TEAM_ID")
+_VERCEL_API_BASE = "https://api.vercel.com"
+# Tag keys the fleet's sweeper reads (profiles/mumu/scripts/vercel_sandbox_sweeper.py):
+# `hermes_profile` names the owning lane, `hermes_task` the kanban card, `hermes_session` the
+# board session whose run decides liveness. All three are set at creation.
+_TAG_PROFILE, _TAG_TASK, _TAG_SESSION = "hermes_profile", "hermes_task", "hermes_session"
+_TAG_RETRY_ATTEMPTS = 3
 
 
 def _ensure_vercel_sdk() -> None:
@@ -209,6 +215,115 @@ def _routed_credentials() -> dict[str, str]:
             "team_id": values["VERCEL_TEAM_ID"]}
 
 
+def _owner_tags(task_id: str) -> dict[str, str]:
+    """Tags every Hermes Vercel sandbox carries from its creation, so it can always be attributed.
+
+    The sweeper keys on these (``profiles/mumu/scripts/vercel_sandbox_sweeper.py``): ``hermes_profile``
+    names the owning lane, ``hermes_task`` the kanban card, ``hermes_session`` the board session whose
+    run row decides whether the box still has a driver. A box that carries none of them is what the
+    sweeper calls ``untagged (pre-fix sandbox)`` and can only be aged out — the attribution has to
+    exist at create time, because a crashed turn never gets to add it later.
+
+    The card id is ``HERMES_KANBAN_TASK``, not ``task_id``: the terminal env is cached under a
+    resolved key (``session:<route>``, ``default``), which is not the card the box works for. Values
+    are bounded and sanitised — Vercel rejects an illegal tag value and that would fail the create,
+    turning attribution into an outage.
+    """
+    profile = profile_name_for_home(get_hermes_home()) or ""
+    session = (os.environ.get("HERMES_SESSION_ID") or "").strip()
+    card = (os.environ.get("HERMES_KANBAN_TASK") or "").strip() or str(task_id or "").strip()
+    if card == "default":
+        card = ""
+    tags = {"hermes": "sandbox"}
+    for key, value in ((_TAG_PROFILE, profile), (_TAG_TASK, card), (_TAG_SESSION, session)):
+        value = "".join(ch for ch in value if ch.isalnum() or ch in "-_.:").strip("-_.")
+        if value:
+            tags[key] = value[:60]
+    return tags
+
+
+def _sandbox_api_params() -> tuple[str, dict[str, str], dict[str, str]] | None:
+    """(project id, query params, bearer headers) for the v2 sandbox API, or None without credentials.
+
+    The 0.7.2 SDK's ``Sandbox.create``/``Sandbox`` has no tag field and no destroy (verified against
+    its source: ``CreateSandboxRequest`` carries no ``tags`` and ``Sandbox`` only stops/snapshots), so
+    tagging and destruction go straight to the same API the SDK calls — ``PATCH v2/sandboxes/{id}``
+    and ``DELETE v2/sandboxes/{id}``, both proven live on 2026-12-13 against boxes the SDK created.
+    Credentials come from the same resolver the SDK uses for this profile: a routed profile's own
+    triple, else the process env the SDK would have read anyway.
+    """
+    try:
+        values = {name: (get_secret_str(name) or "").strip() for name in _TOKEN_VARS}
+    except Exception as exc:
+        logger.debug("Vercel: no sandbox credentials for tag/destroy: %s", exc)
+        return None
+    if not all(values.values()):
+        return None
+    params = {"projectId": values["VERCEL_PROJECT_ID"], "teamId": values["VERCEL_TEAM_ID"]}
+    return values["VERCEL_PROJECT_ID"], params, {"authorization": f"Bearer {values['VERCEL_TOKEN']}"}
+
+
+def _sandbox_api_call(label: str, method: str, path: str, *, json_body: dict | None = None) -> Any:
+    """One v2 sandbox API call with the transient-retry discipline the SDK calls get."""
+    creds = _sandbox_api_params()
+    if creds is None:
+        raise RuntimeError("no Vercel sandbox credentials for this profile")
+    _, params, headers = creds
+
+    def call():
+        return httpx.request(method, f"{_VERCEL_API_BASE}{path}", params=params, headers=headers,
+                             json=json_body, timeout=60)
+
+    response = _retry_vercel_call(label, call, attempts=_TAG_RETRY_ATTEMPTS)
+    if response.status_code == 404:
+        raise FileNotFoundError(f"{label}: 404")
+    response.raise_for_status()
+    return response
+
+
+def _tag_sandbox(sandbox: Any, tags: dict[str, str]) -> bool:
+    """PATCH the owning tags onto a freshly created sandbox; True when the API took them."""
+    name = getattr(getattr(sandbox, "sandbox", None), "id", None) or getattr(sandbox, "name", None)
+    if not name:
+        logger.warning("Vercel: cannot tag a sandbox with no id")
+        return False
+    try:
+        _sandbox_api_call("tag sandbox", "PATCH", f"/v2/sandboxes/{name}", json_body={"tags": tags})
+    except Exception as exc:
+        # A create that cannot be attributed is still a working sandbox: warn loudly with the name
+        # so the sweeper's untagged bucket stays explicable, but never fail the turn over it.
+        logger.warning("Vercel: sandbox %s was created WITHOUT tags %s (the sweeper will see it as "
+                       "untagged): %s", name, tags, exc)
+        return False
+    logger.info("Vercel: sandbox %s tagged %s", name, tags)
+    return True
+
+
+def _destroy_sandbox(sandbox: Any) -> bool:
+    """DELETE a sandbox object after it is stopped; True when the API confirms it is gone.
+
+    ``stop()`` is not an end. Vercel keeps a stopped sandbox in the project's list — the object has no
+    TTL (only its snapshot expires) — so stopping the box at teardown and walking away leaves one
+    object per run behind. Measured 2026-11-06: the nightly sweeper was destroying 236 → 269 → 299 of
+    them and nothing else ever did; the mop was the only reclamation path.
+    """
+    name = getattr(getattr(sandbox, "sandbox", None), "id", None) or getattr(sandbox, "name", None)
+    if not name:
+        return False
+    try:
+        _sandbox_api_call("destroy sandbox", "DELETE", f"/v2/sandboxes/{name}")
+    except FileNotFoundError:
+        return True
+    except Exception as exc:
+        # A failed destroy is a billable leftover, not a failed teardown: the nightly sweep still
+        # reclaims it, so warn with the name rather than raising out of cleanup().
+        logger.warning("Vercel: could not destroy sandbox %s; it stays stopped until the sweeper "
+                       "reclaims it: %s", name, exc)
+        return False
+    logger.info("Vercel: destroyed sandbox %s", name)
+    return True
+
+
 def multiplexed_gateway_credentials(home: Path) -> dict[str, str]:
     """``_routed_credentials()`` for profile *home* as the default profile's multi-profile gateway runs it, for a
     process that is not that gateway (``hermes doctor``, ``hermes status``). Raises ``RoutedCredentialsMissing``.
@@ -239,6 +354,10 @@ class VercelSandboxEnvironment(BaseEnvironment):
     """Vercel cloud sandbox backend."""
 
     _stdin_mode = "payload"
+    # A finished run's own, non-persistent sandbox is retired by release_run_env() at the end of the
+    # turn: the filesystem is not the task's state (a persistent task snapshots it), so leaving the
+    # box running past its turn buys nothing and costs compute plus a sweeper pass.
+    _release_when_run_finishes = True
     # The askpass prologue checks sudo ``-A`` support inside each command, so no capability probe
     # runs here (a timed-out probe could only be cancelled by stopping the sandbox).
     _sudo_askpass_runtime_checked = True
@@ -303,8 +422,11 @@ class VercelSandboxEnvironment(BaseEnvironment):
                                   attempts=_CREATE_RETRY_ATTEMPTS)
 
     def _attach_fresh_sandbox(self, requested_cwd: str) -> None:
-        """Create a sandbox, wait until it runs, then wire cwd/home and the file sync manager."""
+        """Create a sandbox, tag it with its owner, wait until it runs, then wire cwd/home and the sync manager."""
         self._sandbox = self._create_sandbox()
+        # Tagged before anything else can fail: every exit path from here on (a bad cwd probe, a
+        # sync error, a crash) leaves a box the sweeper can attribute instead of an anonymous one.
+        _tag_sandbox(self._sandbox, _owner_tags(self._task_id))
         self._wait_for_running()
         cwd = self._require_sandbox().sandbox.cwd
         self._workspace_root = cwd if cwd.startswith("/") else DEFAULT_VERCEL_CWD
@@ -392,6 +514,10 @@ class VercelSandboxEnvironment(BaseEnvironment):
                     self._wait_for_running()
                     return
                 logger.warning("Vercel: sandbox entered state %s for task %s; recreating", status, self._task_id)
+            # The old box is being abandoned, not resumed: destroy it so a recreate does not leave
+            # the previous object in the project's list for the sweeper to find.
+            self._stop_sandbox(sandbox)
+            _destroy_sandbox(sandbox)
             self._close_sandbox_client(sandbox)
             self._mark_recreated()
         self._attach_fresh_sandbox(requested_cwd)
@@ -502,4 +628,9 @@ class VercelSandboxEnvironment(BaseEnvironment):
         self._snapshot_sandbox(sandbox)
         # Always stop the sandbox during cleanup to avoid resource leaks (matches Modal/Daytona).
         self._stop_sandbox(sandbox)
+        # ...then destroy the object: a stop leaves a billable entry in the project's list with no
+        # TTL, so a teardown that only stops is the leak the nightly sweeper exists to mop up. A
+        # persistent task's stop snapshot is its restore point and destroy() keeps snapshots, so
+        # the next create still restores from it.
+        _destroy_sandbox(sandbox)
         self._close_sandbox_client(sandbox)
