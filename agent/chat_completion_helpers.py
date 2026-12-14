@@ -2207,7 +2207,7 @@ def cleanup_task_resources(agent, task_id: str) -> None:
 
     try:
         _release_cloud_sandbox()
-    except Exception as e:
+    except Exception as e:  # health: allow BLE001 -- teardown boundary: a sandbox that cannot be released must not fail the turn, and the next turn's reaper still covers it
         if agent.verbose_logging:
             logger.warning("Failed to release cloud sandbox for task %s: %s", task_id, e)
 
