@@ -1412,6 +1412,52 @@ class TestActiveAgentsTurnBoundaryWrite:
         assert "desired_state" not in status.read_runtime_status()
 
 
+class TestRuntimeStatusDiskMerge:
+    """The disk round-trip, not just the payload: the writer lays the snapshot over the file, so a
+    key the snapshot drops must not be re-supplied by the on-disk copy."""
+
+    def test_boot_clear_drops_stale_restart_keys_from_the_file(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        state = tmp_path / "gateway_state.json"
+        state.write_text(json.dumps({
+            "gateway_state": "draining", "restart_phase": "force",
+            "restart_deadline_at": 1796963252.4, "restart_ordered": True,
+            "desired_state": "running",
+        }), encoding="utf-8")
+
+        status.write_runtime_status(
+            gateway_state="starting", restart_requested=False,
+            restart_phase=None, restart_deadline_at=None, reload_existing=True)
+
+        assert status.flush_runtime_status(timeout=2.0)
+        record = status.read_runtime_status()
+        assert "restart_phase" not in record
+        assert "restart_deadline_at" not in record
+        assert "restart_ordered" not in record
+        assert record["gateway_state"] == "starting"
+        # An out-of-process stamp still wins over the snapshot.
+        assert record["desired_state"] == "running"
+
+    def test_merge_keeps_out_of_process_keys_and_drops_what_the_payload_omits(self, tmp_path):
+        state = tmp_path / "gateway_state.json"
+        state.write_text(json.dumps({
+            "pid": 1, "restart_phase": "force", "restart_deadline_at": 1.0,
+            "restart_ordered": True, "desired_state": "stopped", "migrated_from": "legacy-container-cmd",
+            "timestamp": 1797000000,
+        }), encoding="utf-8")
+
+        merged = status._merge_over_on_disk(
+            state, {"pid": 2, "gateway_state": "starting", "restart_requested": False})
+
+        assert merged["pid"] == 2 and merged["gateway_state"] == "starting"
+        assert merged["desired_state"] == "stopped"
+        assert merged["migrated_from"] == "legacy-container-cmd"
+        assert merged["timestamp"] == 1797000000
+        assert "restart_phase" not in merged
+        assert "restart_deadline_at" not in merged
+        assert "restart_ordered" not in merged
+
+
 class TestGatewayBusyDerivation:
     """Pure contract for derive_gateway_busy / derive_gateway_drainable — the
     single shared definition both /api/status and /health/detailed consume."""

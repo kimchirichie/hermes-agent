@@ -65,12 +65,22 @@ _runtime_status_state_path: Optional[Path] = None
 _runtime_status_state: Optional[dict[str, Any]] = None
 
 
+# Keys OTHER processes stamp on this file, which the gateway never owns, so the on-disk value wins:
+# ``desired_state`` (the operator's start/stop intent, written by the s6 lifecycle commands) and
+# ``migrated_from`` + ``timestamp`` (the container seed for a pre-s6 ``gateway run`` container).
+# Every other key follows the snapshot, so a key the snapshot drops (the boot clear of
+# ``restart_phase``, ``restart_deadline_at`` and ``restart_ordered``) is gone from the file too.
+_OUT_OF_PROCESS_KEYS = ("desired_state", "migrated_from", "timestamp")
+
+
 def _merge_over_on_disk(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
-    """Lay the snapshot over the file; a readable file's ``desired_state`` (operator intent, set out of process) wins."""
+    """Lay the snapshot over the file: the snapshot owns every key but the out-of-process ones."""
     existing = _read_json_file(path)
     if not isinstance(existing, dict):
         return payload
-    return {**existing, **{key: value for key, value in payload.items() if key != "desired_state"}}
+    merged = {key: value for key, value in payload.items() if key not in _OUT_OF_PROCESS_KEYS}
+    merged.update({key: existing[key] for key in _OUT_OF_PROCESS_KEYS if key in existing})
+    return merged
 
 
 _runtime_status_writer: Optional[_RuntimeStatusWriter] = None
