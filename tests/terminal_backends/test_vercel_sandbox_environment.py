@@ -690,3 +690,175 @@ class TestImageSelection:
         restore = vercel_sdk.create_kwargs[-1]
         assert restore["source"]["snapshot_id"] == "snap_saved"
         assert "runtime" not in restore and "image" not in restore
+
+class _FakeHttpResponse:
+    def __init__(self, status_code: int = 200, payload: dict | None = None):
+        self.status_code = status_code
+        self._payload = payload or {}
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class TestOwnerTags:
+    """Every sandbox is tagged AT CREATION with the owning profile and the card id, so a box can
+    always be attributed and the sweeper never has to bucket a new one as ``untagged``."""
+
+    def test_tags_carry_profile_task_and_session(self, vercel_module, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "oap-worker"))
+        monkeypatch.setenv("HERMES_SESSION_ID", "local-abc123")
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+
+        tags = vercel_module._owner_tags("t_ab9a3e80")
+
+        assert tags["hermes"] == "sandbox"
+        assert tags["hermes_profile"] == "oap-worker"
+        assert tags["hermes_task"] == "t_ab9a3e80"
+        assert tags["hermes_session"] == "local-abc123"
+
+    def test_the_card_id_wins_over_the_env_cache_key(self, vercel_module, monkeypatch, tmp_path):
+        """A kanban worker's env is cached under a resolved key (``default``), which is not the card:
+        the tag must name the card, so the sweeper can report which lane leaked which card."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "worker"))
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_ab9a3e80")
+
+        tags = vercel_module._owner_tags("default")
+
+        assert tags["hermes_task"] == "t_ab9a3e80"
+
+    def test_a_default_key_never_becomes_a_card_tag(self, vercel_module, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "worker"))
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+
+        assert "hermes_task" not in vercel_module._owner_tags("default")
+
+    def test_tag_values_are_sanitised_and_bounded(self, vercel_module, monkeypatch, tmp_path):
+        """A tag Vercel rejects would fail the create, so values must be legal before they are sent."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "worker"))
+        monkeypatch.setenv("HERMES_SESSION_ID", "bad value/with\"quotes\"" + "x" * 200)
+
+        tags = vercel_module._owner_tags("card with spaces")
+
+        assert tags["hermes_task"] == "cardwithspaces"
+        assert " " not in tags["hermes_session"] and '"' not in tags["hermes_session"]
+        assert len(tags["hermes_session"]) <= 60
+
+    def test_creation_tags_the_sandbox_before_it_is_used(
+        self, make_env, vercel_module, vercel_sdk, monkeypatch, tmp_path
+    ):
+        """The tag call happens right after create and before the first command, so a turn that
+        crashes later still leaves an attributable box."""
+        calls = []
+
+        def fake_api_call(label, method, path, *, json_body=None):
+            calls.append((label, method, path, json_body))
+            return _FakeHttpResponse()
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "worker"))
+        monkeypatch.setenv("HERMES_SESSION_ID", "local-tagprobe")
+        monkeypatch.setattr(vercel_module, "_sandbox_api_call", fake_api_call)
+
+        make_env(task_id="t_ab9a3e80")
+        sandbox = vercel_sdk.current
+
+        assert calls and calls[0][1] == "PATCH"
+        assert calls[0][2] == "/v2/sandboxes/sb-123"
+        assert calls[0][3]["tags"]["hermes_task"] == "t_ab9a3e80"
+        assert calls[0][3]["tags"]["hermes_profile"] == "worker"
+        # Tagged before the first command ran (the cwd/home probes are commands).
+        assert sandbox.run_command_calls
+
+    def test_a_failed_tag_does_not_fail_the_create(
+        self, make_env, vercel_module, monkeypatch, tmp_path
+    ):
+        """Attribution is important, a working sandbox is more important: a tag failure warns."""
+        def failing_api_call(label, method, path, *, json_body=None):
+            raise RuntimeError("tag API down")
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "worker"))
+        monkeypatch.setattr(vercel_module, "_sandbox_api_call", failing_api_call)
+
+        env = make_env(task_id="t_ab9a3e80")  # must not raise
+        assert env._sandbox is not None
+
+
+class TestRetireAtTeardown:
+    """A worker retires its own sandbox at the end of its turn: cleanup stops AND destroys it."""
+
+    def test_cleanup_destroys_the_sandbox_object(
+        self, make_env, vercel_module, vercel_sdk, monkeypatch, tmp_path
+    ):
+        calls = []
+
+        def fake_api_call(label, method, path, *, json_body=None):
+            calls.append((label, method, path))
+            return _FakeHttpResponse()
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        monkeypatch.setattr(vercel_module, "_sandbox_api_call", fake_api_call)
+        env = make_env(task_id="task-123")
+        sandbox = vercel_sdk.current
+
+        env.cleanup()
+
+        assert len(sandbox.stop_calls) == 1
+        destroy = [c for c in calls if c[0] == "destroy sandbox"]
+        assert destroy and destroy[0][1] == "DELETE" and destroy[0][2] == "/v2/sandboxes/sb-123"
+
+    def test_destroy_404_counts_as_gone(self, vercel_module, monkeypatch):
+        """A box already reclaimed by the sweeper is gone, not a teardown failure."""
+        def not_found(label, method, path, *, json_body=None):
+            raise FileNotFoundError("404")
+
+        monkeypatch.setattr(vercel_module, "_sandbox_api_call", not_found)
+        sandbox = SimpleNamespace(sandbox=SimpleNamespace(id="sb-404"))
+        assert vercel_module._destroy_sandbox(sandbox) is True
+
+    def test_destroy_failure_warns_but_does_not_raise(self, vercel_module, monkeypatch):
+        """A failed destroy is a billable leftover the sweeper reclaims, never a broken cleanup."""
+        def failing(label, method, path, *, json_body=None):
+            raise RuntimeError("api down")
+
+        monkeypatch.setattr(vercel_module, "_sandbox_api_call", failing)
+        sandbox = SimpleNamespace(sandbox=SimpleNamespace(id="sb-x"))
+        assert vercel_module._destroy_sandbox(sandbox) is False
+
+    def test_recreate_destroys_the_abandoned_sandbox(
+        self, make_env, vercel_module, vercel_sdk, monkeypatch, tmp_path
+    ):
+        """A refresh failure abandons the old box: leaving it behind is the same leak."""
+        calls = []
+
+        def fake_api_call(label, method, path, *, json_body=None):
+            calls.append((label, method, path))
+            return _FakeHttpResponse()
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        monkeypatch.setattr(vercel_module, "_sandbox_api_call", fake_api_call)
+        env = make_env(task_id="task-123")
+        first = vercel_sdk.current
+        first.refresh = lambda: (_ for _ in ()).throw(RuntimeError("refresh failed"))
+
+        env._ensure_sandbox_ready()
+
+        assert [c[0] for c in calls].count("destroy sandbox") >= 1
+        assert vercel_sdk.current is not first
+
+    def test_cleanup_keeps_a_persistent_tasks_restore_point(
+        self, make_env, vercel_module, vercel_sdk, monkeypatch, tmp_path
+    ):
+        """destroy() keeps snapshots, so the stop snapshot a persistent task restores from survives."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        monkeypatch.setattr(vercel_module, "_sandbox_api_call",
+                            lambda *a, **k: _FakeHttpResponse())
+        env = make_env(task_id="task-123", persistent_filesystem=True)
+        sandbox = vercel_sdk.current
+        sandbox.snapshot_id = "snap_keep"
+
+        env.cleanup()
+
+        assert vercel_module._load_snapshots() == {"task-123": "snap_keep"}

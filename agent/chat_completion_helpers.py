@@ -2196,6 +2196,20 @@ def cleanup_task_resources(agent, task_id: str) -> None:
         except Exception as e:
             if agent.verbose_logging:
                 logger.warning("Failed to cleanup %s for task %s: %s", label, task_id, e)
+    # The cleanup above addresses the env by the TURN's id, which is not the key a cloud sandbox is
+    # cached under (a session key or "default"), so a one-off run that exited left its box running for
+    # the idle-reaper window — and a stopped box is still an object the nightly sweeper has to destroy.
+    # release_run_env() retires it when this really was the run's own, non-persistent sandbox; it is a
+    # no-op for every local/docker/persistent backend.
+    def _release_cloud_sandbox() -> None:
+        from terminal_backends.lifecycle import release_run_env
+        release_run_env(task_id)
+
+    try:
+        _release_cloud_sandbox()
+    except Exception as e:
+        if agent.verbose_logging:
+            logger.warning("Failed to release cloud sandbox for task %s: %s", task_id, e)
 
 
 def _build_partial_stream_stub(role, full_content, full_reasoning, model_name, usage_obj, *,

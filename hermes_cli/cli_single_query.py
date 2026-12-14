@@ -471,6 +471,12 @@ def _install_single_query_signal_handlers(cli):
                     _signal.signal(_signal.SIGALRM, _kill_foreground_and_exit)
                     _signal.alarm(5)
             with suppress(Exception):
+                # os._exit(0) runs neither atexit nor the turn finalizer, so the cloud sandbox this
+                # turn created has to be retired here or it outlives the worker as a billable orphan
+                # (the sweeper's job was to find exactly these a day later). Bounded by the deadman.
+                from terminal_backends.lifecycle import retire_run_sandboxes
+                retire_run_sandboxes()
+            with suppress(Exception):
                 # Durable flush FIRST: memory-provider shutdown inside _run_cleanup can issue aux-LLM calls,
                 # and nothing after it may fail in a way that loses the turn (#88583).
                 # os._exit(0) skips atexit AND SessionDB's token-drain hook, so flush + finalize the session

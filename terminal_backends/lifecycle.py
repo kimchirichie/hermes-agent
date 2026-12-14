@@ -397,6 +397,82 @@ def cleanup_vm(task_id: str, *, force_remove: bool = False):
     )
 
 
+def release_run_env(task_id: Optional[str], *, session_ending: bool = False) -> bool:
+    """Retire the cloud-sandbox env a finished run created; True when one was released.
+
+    A cloud sandbox env is cached under the SESSION key (``session:<key>``) or the shared
+    ``"default"`` — never under the turn's own task id — so the per-turn ``cleanup_vm(task_id)``
+    could never find it: a long-lived gateway serving one-shot runs (``hermes -z``, the kanban
+    dispatcher) left the box running after the CLI exited, billable, until the idle reaper
+    (``terminal.lifetime_seconds``) or the platform's own execution_time_limit stopped it, and a
+    stopped box is still an object in the project's list. The sweeper then had to destroy it a day
+    later, which is what its ``untagged`` count was measuring.
+
+    Every guard must pass before anything is stopped:
+      * the backend declares ``_release_when_run_finishes`` (a cloud sandbox whose filesystem is
+        not the task's state — Vercel today);
+      * the env is NOT persistent: a persistent filesystem IS the task's state, snapshotted at
+        cleanup and restored on the next create, so stopping it here would discard the task's work;
+      * no terminal call is in flight on it and no background process still runs inside it;
+      * *session_ending* (the whole session is over) or the run is explicitly one-off. A live
+        conversation keeps its sandbox; the idle reaper covers it afterwards.
+    """
+    from tools.terminal_tool import (
+        _active_environments, _calls_in_flight, _env_lock, _resolve_container_task_id,
+    )
+    if not task_id:
+        return False
+    key = _resolve_container_task_id(task_id)
+    with _env_lock:
+        env = _active_environments.get(key)
+        busy = _calls_in_flight.get(key, 0)
+    if env is None or busy:
+        return False
+    if not getattr(env, "_release_when_run_finishes", False) or getattr(env, "_persistent", True):
+        return False
+    if not session_ending:
+        from gateway.session_finite import is_finite_turn
+        with _quiet("one-shot turn probe raised"):
+            if not is_finite_turn():
+                return False
+    try:
+        from terminal_backends.process_registry import process_registry
+        if process_registry.has_running_in_env(key, env):
+            logger.info("Keeping the cloud sandbox cached under %s: a background process still "
+                        "runs in it for finished run %s", key, task_id)
+            return False
+    except ImportError:
+        pass
+    logger.info("Releasing the %s sandbox cached under %s for finished run %s",
+                getattr(env, "env_type", "cloud"), key, task_id)
+    cleanup_vm(key)
+    return True
+
+
+def retire_run_sandboxes() -> int:
+    """Tear down every cached cloud-sandbox env whose filesystem is not task state; count retired.
+
+    The hard-exit path (a kanban worker SIGTERMed at ``max_runtime_seconds`` calls ``os._exit``, which
+    runs neither ``atexit`` nor ``finally``) and any other path that cannot unwind normally use this:
+    the boxes it stops are the ones ``release_run_env`` would have retired, and leaving them running
+    is what makes a timed-out turn a billable orphan the sweeper has to find a day later.
+    """
+    from tools.terminal_tool import _active_environments, _env_lock
+    with _env_lock:
+        targets = [(key, env) for key, env in _active_environments.items()
+                   if getattr(env, "_release_when_run_finishes", False)
+                   and not getattr(env, "_persistent", True)]
+    retired = 0
+    for key, env in targets:
+        try:
+            logger.info("Retiring the cloud sandbox cached under %s for a run that is ending hard", key)
+            cleanup_vm(key)
+            retired += 1
+        except Exception as exc:
+            logger.warning("Could not retire the cloud sandbox cached under %s: %s", key, exc)
+    return retired
+
+
 def _evict_environment_for_task(task_id: Optional[str]) -> None:
     """Drop any cached env for *task_id* (and its collapsed key) after an
     infrastructure failure, so later calls don't reuse a dead connection."""
