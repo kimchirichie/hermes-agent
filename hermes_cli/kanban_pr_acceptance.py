@@ -265,26 +265,26 @@ def collect_acceptance(contract: str, published_pr: str | None,
             # merged PR must never be held open by a read about a policy the merge already
             # satisfied, or shipped work becomes unclosable in every lane without admin.
             receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
+            # Three states, not two (t_cedd6cfe): a refused policy read must be RECORDED,
+            # never silently dropped. The merge is still terminal evidence, so this does
+            # not veto - but the receipt says the policy was unreadable.
+            receipt["protection"] = (
+                {"state": "unreadable",
+                 "reason": "GraphQL branchProtectionRule FORBIDDEN for this login"}
+                if denied else {"state": "readable"})
             return _settle(_merged_acceptance(receipt, repo, number, pr, sha, profile_home))
-        rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
-                     paginate=True, profile_home=profile_home)
-        for page in rules:
-            for rule in page:
-                if rule["type"] == "required_status_checks":
-                    required.update((r["context"], r.get("integration_id"))
-                                    for r in rule["parameters"]["required_status_checks"])
+        # Read the branch's required-check policy: THREE outcomes, not two (t_cedd6cfe).
+        # See :func:`_read_required_policy` for why "denied" alone is not unreadability.
+        required, rules_error = _read_required_policy(repo, branch, required, profile_home)
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
+        if denied and not required:
+            # Neither read established a policy: the GraphQL field was refused and the rules
+            # read gave nothing (or was refused outright). This is UNREADABLE, not "no checks".
+            return _settle(_unreadable_policy_acceptance(
+                receipt, repo, number, sha, pr, profile_home,
+                _unreadable_reason(rules_error)))
+        receipt["protection"] = {"state": "readable"}
         if not required:
-            if denied:
-                # The policy itself was unreadable: we cannot say whether checks were
-                # required, so this is a checker-side failure, not missing work evidence.
-                receipt.update(
-                    classification="infra",
-                    detail="GitHub refused the branch-protection read for this login, so the "
-                           "required-check policy is unknown; the card's work is not thereby judged.",
-                    recovery="Retry completion once the acceptance read can see the repository's "
-                             "protection policy; no work change is implied.")
-                return _settle(receipt)
             receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
             return _settle(receipt)
         pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
@@ -388,12 +388,161 @@ def _merged_acceptance(receipt: dict, repo: str, number: int, pr: dict, sha: str
     receipt["approvals"] = approvals
     receipt["classification"] = "merged"
     receipt["ok"] = True
+    protection_note = ""
+    if (receipt.get("protection") or {}).get("state") == "unreadable":
+        # Never silent (t_cedd6cfe): the merge stands, and the receipt says the policy read
+        # was refused so nobody later mistakes this for a verified-policy completion.
+        protection_note = (f" Protection state could not be read: "
+                           f"{(receipt.get('protection') or {}).get('reason')}.")
     receipt["detail"] = (
         f"PR is merged as {merge_oid} (head {sha}); the merge is terminal evidence of the "
         f"published work. Merge commit readable: {'yes' if verified else 'no'}; "
         f"approving reviews recorded: {len(approvals)}; reviewDecision: {receipt['review_decision']}."
+        + protection_note
     )
     receipt["recovery"] = "No action: the PR is merged and the card can complete."
+    return receipt
+
+
+def _read_required_policy(repo: str, branch: str, required: set,
+                          profile_home: str | None) -> tuple[set, str | None]:
+    """Union the REST ``/rules/branches`` required checks into *required*.
+
+    Returns ``(required, error)`` where *error* is the refusal text when the rules read
+    itself failed, else None. This is one of the three policy states (t_cedd6cfe): the
+    caller combines it with the GraphQL ``branchProtectionRule`` outcome.
+
+    ``denied`` on the GraphQL side is NOT unreadability by itself: that field is FORBIDDEN
+    to every fine-grained PAT / App token, so it is refused for most lanes while
+    ``/rules/branches`` answers the same policy fine. Only when this read also yields no
+    policy do we genuinely lack one.
+    """
+    try:
+        rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
+                     paginate=True, profile_home=profile_home)
+    except _GateAuthError as exc:
+        return required, str(exc)
+    for page in rules:
+        for rule in page:
+            if rule["type"] == "required_status_checks":
+                required.update((r["context"], r.get("integration_id"))
+                                for r in rule["parameters"]["required_status_checks"])
+    return required, None
+
+
+def _unreadable_reason(rules_error: str | None) -> str:
+    """The human-readable reason a policy could not be established (recorded on the receipt)."""
+    reason = "GraphQL branchProtectionRule FORBIDDEN"
+    if rules_error:
+        return reason + f"; rules read refused ({rules_error})"
+    return reason + "; /rules/branches returned no required status checks"
+
+
+def _unreadable_policy_acceptance(receipt: dict, repo: str, number: int, sha: str, pr: dict,
+                                  profile_home: str | None, reason: str) -> dict:
+    """The required-check POLICY could not be read. Decide on evidence that does not need it.
+
+    Three states, not two (t_cedd6cfe). This is the third one. The freeze it fixes: on
+    OminousApp#936 the GraphQL ``branchProtectionRule`` field was FORBIDDEN to the lane's
+    App token and ``/rules/branches`` answered nothing, so the policy read as "no required
+    checks" and the card was refused for two days while its APPROVED, green PR had already
+    merged and deployed. A credential fault must never become a work stoppage.
+
+    The rule, and why it is not a hole:
+      * An unapproved head still refuses. Nothing here waves through a PR that no reviewer
+        accepted, and nothing here grants a merge - this gate runs at completion time, on a
+        PR that already exists.
+      * An APPROVED head still requires every check-run on that exact head to be green.
+        Without a policy we cannot name the REQUIRED contexts, so we demand the strongest
+        evidence we can read: every check-run at ``sha`` succeeded and none is pending.
+      * Whatever we decided, ``protection`` records ``unreadable`` and the reason, so the
+        receipt is never silent about the missing read.
+    """
+    receipt["protection"] = {"state": "unreadable", "reason": reason}
+    decision = pr.get("reviewDecision")
+    receipt["review_decision"] = decision
+    if decision != "APPROVED":
+        # Still refuses - the card's requirement is only that an unapproved head keeps
+        # blocking. The classification stays a CHECKER fact (``infra`` / cause ``checker``):
+        # the read failed, so no verdict on the work is possible, and the retry budget is
+        # not spent on a credential fault. The missing approval is named in the detail so
+        # the next reader sees both facts, and the unreadable policy is recorded above.
+        receipt.update(
+            classification="infra",
+            detail=(f"The branch-protection policy could not be read ({reason}), so the "
+                    f"required-check set is unknown, and no approving review is recorded at "
+                    f"head {sha} (reviewDecision: {decision or 'none'}). This is a checker-side "
+                    f"read failure, not a verdict on the card's work; the head is not accepted "
+                    f"because it has no approval."),
+            recovery=("Get an approving review at this head, or retry completion once the "
+                      "protection policy is readable. No work change is implied by the read "
+                      "failure itself."))
+        return receipt
+    # APPROVED: demand green check-runs at the exact head, the strongest readable evidence.
+    try:
+        pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
+                     paginate=True, profile_home=profile_home)
+        runs = [run for page in pages for run in page["check_runs"]]
+        if len({r["id"] for r in runs}) != pages[0]["total_count"]:
+            raise ValueError("Incomplete check-run pagination")
+    except (_GateAuthError, OSError, subprocess.SubprocessError, ValueError, KeyError,
+            TypeError, IndexError):
+        receipt.update(
+            classification="infra",
+            detail=(f"The branch-protection policy could not be read ({reason}), and the "
+                    f"check-runs at head {sha} could not be read either, so neither the "
+                    f"policy nor the head's CI is verifiable. The card's work is not judged."),
+            recovery="Retry completion when GitHub's check-run read is available again.")
+        return receipt
+    outcomes = []
+    for run in runs:
+        classification = _classify(run, sha, run.get("conclusion"), True)
+        outcomes.append(classification)
+        receipt["checks"].append({"name": run["name"], "id": run["id"],
+            "url": run.get("html_url"), "head_sha": run.get("head_sha"),
+            "classification": classification, "conclusion": run.get("conclusion")})
+    # Old-head successes are never transferable, and a pending run is not a success.
+    if not outcomes:
+        receipt.update(
+            classification="infra",
+            detail=(f"The branch-protection policy could not be read ({reason}), and head "
+                    f"{sha} carries no check-runs, so nothing about its CI can be verified."),
+            recovery="Retry completion when the head has check-runs, or use a local-only "
+                     "contract for a task with no CI.")
+        return receipt
+    # Re-read the PR: the head must still be the one the approvals and runs describe.
+    try:
+        current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
+        if current["head"]["sha"] != sha:
+            receipt.update(classification="stale",
+                           detail="PR head changed while collecting evidence; retry.")
+            return receipt
+    except (_GateAuthError, OSError, subprocess.SubprocessError, ValueError, KeyError,
+            TypeError, IndexError):
+        receipt.update(
+            classification="infra",
+            detail=(f"The branch-protection policy could not be read ({reason}), and the PR "
+                    f"head could not be re-read to confirm the evidence still applies."),
+            recovery="Retry completion when GitHub's PR read is available again.")
+        return receipt
+    worst = next((x for x in outcomes if x != "success"), None)
+    if worst is not None:
+        receipt.update(
+            classification=worst,
+            detail=(f"The branch-protection policy could not be read ({reason}), so the "
+                    f"required-check set is unknown; judged instead on every check-run at "
+                    f"head {sha}, where at least one is {worst}. The work is not accepted."),
+            recovery="Fix the failing/pending checks at this head, then retry completion.")
+        return receipt
+    receipt.update(
+        classification="success",
+        ok=True,
+        detail=(f"The branch-protection policy could not be read ({reason}), so the "
+                f"required-check set is unknown. The card completes on the readable evidence "
+                f"instead: head {sha} is APPROVED and all {len(outcomes)} check-run(s) at "
+                f"that head are green. Protection state could not be read: {reason}."),
+        recovery="No action: the head is APPROVED and green; the unreadable policy is "
+                 "recorded on this receipt.")
     return receipt
 
 
