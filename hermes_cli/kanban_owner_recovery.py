@@ -364,6 +364,17 @@ def managed_run_preflight(conn, task_id, worker_pid, claim_lock) -> bool:
     return bool(_managed_run_result(conn, task_id, worker_pid, claim_lock).get("preflight"))
 
 
+def managed_run_harness(conn, task_id, worker_pid, claim_lock) -> str:
+    """``'harness: <code>'`` when this run's own result named a harness fault, else ``''``.
+
+    Same authority rule as :func:`managed_run_preflight`: only this claim's own attempt may say
+    it. The worker sets it for a persistence-harness condition (``outbox_full``), which says
+    nothing about the card's work but must be nameable on the board.
+    """
+    fault = _managed_run_result(conn, task_id, worker_pid, claim_lock).get("harness")
+    return fault if isinstance(fault, str) and fault.startswith("harness: ") else ""
+
+
 def _managed_run_result(conn, task_id, worker_pid, claim_lock) -> dict:
     """The current run's ``worker_result`` payload when it speaks for this claim, else ``{}``."""
     def latest(kind):

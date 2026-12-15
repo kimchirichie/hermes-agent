@@ -69,12 +69,14 @@ class _Board:
         admission=("terminal", "interrupted"), worker_lost: str | None = "EOFError",
         status: str = "running", failures: int = 0, max_retries=None, worker_exit: int | None = None,
         preflight: bool = False, run_started: int | None = None, last_output: str = "",
+        harness: str = "",
     ) -> int:
         """A ``running`` card whose worker died under the named owner.
 
         *worker_exit* writes the attempt's own ``worker_result`` (the managed worker records it
         before it dies); None leaves the attempt with no exit of its own. *preflight* adds the
-        worker's own "died before its first turn" marker, *run_started* moves the attempt's start
+        worker's own "died before its first turn" marker, *harness* adds the persistence-harness
+        fault it recorded (``harness: outbox_full``), *run_started* moves the attempt's start
         (default: ten minutes ago, i.e. not a fast-fail), *last_output* is the worker's own words.
         Calling it again for the same task records a NEW attempt on the same card.
         """
@@ -116,6 +118,8 @@ class _Board:
                        "last_output": last_output}
             if preflight:
                 payload["preflight"] = True
+            if harness:
+                payload["harness"] = harness
             self.event(tid, run, "worker_result", payload, NOW - 45)
         if admission:
             with sqlite3.connect(self.ledger) as store:
@@ -325,6 +329,43 @@ def test_a_midwork_crash_still_retries_up_to_the_failure_limit(board):
     assert (row["status"], row["consecutive_failures"]) == ("ready", 1)
     assert row["block_kind"] is None
     assert "preflight" not in _gave_up(board, "t_midwork")
+
+
+def test_a_harness_crash_parks_with_a_reason_the_blocked_sweep_can_read(board):
+    """t_ce8b4121: two runs died ``outbox_full`` and the card surfaced as "no reason recorded".
+
+    The harness fault is not the card's work, so the run stays ``crashed`` and the ordinary retry
+    budget applies — but the block must NAME it, both on the ``gave_up`` payload and on the
+    ``blocked`` event the blocked sweep reads for its "why" line, typed ``transient``.
+    """
+    for _ in range(2):
+        board.dead_attempt("t_outbox", owner_pid=os.getpid(), worker_exit=1,
+                           admission=("terminal", "interrupted"),
+                           last_output="WorkerPersistenceError: outbox_full: 1 pending entry, 4194304 bytes > 4194304 bound",
+                           harness="harness: outbox_full")
+        kbd.detect_crashed_workers(board.conn, board="default")
+
+    row = board.state("t_outbox")
+    assert (row["status"], row["block_kind"], row["consecutive_failures"]) == ("blocked", "transient", 2)
+    assert "harness: outbox_full" in (row["last_failure_error"] or "")
+    run = board.run_row("t_outbox")
+    assert (run["status"], run["outcome"]) == ("crashed", "crashed")
+    assert json.loads(run["metadata"])["harness"] == "harness: outbox_full"
+
+    gave_up = _gave_up(board, "t_outbox")
+    assert gave_up["harness"] == "harness: outbox_full" and gave_up["block_kind"] == "transient"
+    # What the blocked sweep prints: the newest ``blocked`` event's reason.
+    blocked = json.loads(board.conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'blocked' ORDER BY id DESC LIMIT 1",
+        ("t_outbox",)).fetchone()["payload"])
+    assert blocked["reason"] == "harness: outbox_full"
+
+    # Counter-governed, not a human block: at the failure limit it stays parked.
+    assert kb.recompute_ready(board.conn, failure_limit=2) == 0
+    assert board.state("t_outbox")["status"] == "blocked"
+    # An explicit unblock is a fresh start, exactly as for any breaker trip.
+    assert kb.unblock_task(board.conn, "t_outbox") is True
+    assert board.state("t_outbox")["status"] == "ready"
 
 
 def test_failure_line_quotes_the_workers_own_exception_once():

@@ -53,7 +53,7 @@ def test_worker_survives_owner_restart_without_repeating_tool(tmp_path):
                 assert first['wrong_profile'] == 'profile_mismatch'
                 assert first['wrong_generation'] == 'stale_generation'
                 assert first['conflict'] == 'admission_conflict'
-                assert first['outbox_full'] == 'outbox_full'
+                assert first['outbox_full'].startswith('outbox_full: ')
                 assert first['writable_canonical_fds'] == []
                 assert first['canonical_opens'] == []
                 with sqlite3.connect(f'file:{home / "state.db"}?mode=ro', uri=True) as db:
