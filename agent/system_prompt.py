@@ -442,17 +442,23 @@ def _bot_mode_parts(agent: Any) -> list[str]:
     parts: list[str] = []
     try:
         from bots.roster_probe import epoch_line, get_bot_mode_protocol_section
-        agent._bot_chat_prompt_owner = is_bot_chat(agent)
-        if not agent._bot_chat_prompt_owner:
+        _is_bot_chat = is_bot_chat(agent)
+        agent._bot_chat_prompt_owner = _is_bot_chat
+        _kanban_bot_ok = False
+        if not _is_bot_chat:
+            from tools.message_agent_tool import message_agent_authorized
+            _kanban_bot_ok = bool(message_agent_authorized(agent))
+        if not (_is_bot_chat or _kanban_bot_ok):
             return parts
         # A fresh build must not stamp a process-cached, pre-rename name with today's epoch.
         _bot_section = get_bot_mode_protocol_section(_agent_home(agent), force_refresh=True)
         if _bot_section:
             parts.append(_bot_section)
-            # Capability epoch lets the restore path rebuild ONCE per
-            # user-initiated capability change in an eternal session.
-            parts.append(epoch_line(_agent_home(agent)))
-            agent._bot_chat_timeless_prompt = True
+            if _is_bot_chat:
+                # Capability epoch lets the restore path rebuild ONCE per
+                # user-initiated capability change in an eternal session.
+                parts.append(epoch_line(_agent_home(agent)))
+                agent._bot_chat_timeless_prompt = True
     except Exception:
         pass
     return parts

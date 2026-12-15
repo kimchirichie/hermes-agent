@@ -93,7 +93,28 @@ def _is_kanban_turn(agent: Any) -> bool:
         return True
     if str(getattr(agent, "_session_source", "") or "").strip().lower() == "kanban":
         return True
-    return bool(getattr(agent, "_kanban_task_id", None))
+    if getattr(agent, "_kanban_task_id", None):
+        return True
+    with contextlib.suppress(Exception):
+        from agent.delegation_context import owned_kanban_task
+
+        if owned_kanban_task():
+            return True
+    with contextlib.suppress(Exception):
+        sid = getattr(agent, "session_id", None)
+        if sid:
+            persistence = getattr(agent, "persistence", None)
+            if persistence is not None and hasattr(persistence, "sessions"):
+                rec = persistence.sessions.get(sid)
+                src = rec.get("source") if isinstance(rec, dict) else getattr(rec, "source", None)
+                if str(src or "").strip().lower() == "kanban":
+                    return True
+            worker_store = getattr(agent, "_session_db", None)
+            if worker_store is not None and hasattr(worker_store, "get_session"):
+                row = worker_store.get_session(sid)
+                if isinstance(row, dict) and str(row.get("source") or "").strip().lower() == "kanban":
+                    return True
+    return False
 
 
 def message_agent_authorized(agent: Any) -> bool:
