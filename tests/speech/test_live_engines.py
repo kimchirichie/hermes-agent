@@ -473,6 +473,39 @@ def test_chatgpt_sign_in_dials_the_subscription_live_call(openai_creds, monkeypa
     assert "audio" not in body["session"]
 
 
+def test_chatgpt_sign_in_injects_profile_persona_into_initial_items(openai_creds, monkeypatch):
+    """ChatGPT's codex realtime endpoint ignores session['instructions'], so a profile's custom
+    voice instructions must be prepended to initial_items as a developer message ahead of history."""
+    openai_creds.signed_in = True
+    _use_config(monkeypatch, {
+        "voice_chat_mode": "gpt-live",
+        "gpt_live": {"auth": "subscription", "instructions": "Your name is Ani, Rick's personal operator."},
+    })
+    seen = {}
+
+    class _Answer(_Resp):
+        headers = {"Location": "/v1/live/rtc_sub_persona"}
+
+        def __init__(self):
+            self._raw = b"v=0\r\nanswer"
+
+    def chatgpt(req, timeout=0):
+        seen["body"] = json.loads(req.data)
+        return _Answer()
+
+    monkeypatch.setattr(live, "open_credentialed_url", chatgpt)
+    history = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+    create_live_session(LiveSessionRequest(engine="gpt-live", sdp="v=0 offer", history=history))
+
+    items = seen["body"]["session"]["initial_items"]
+    assert items[0] == {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "Your name is Ani, Rick's personal operator."}],
+    }
+    assert items[1:] == history
+
+
 def _gpt_live_vendor(monkeypatch, chatgpt_status):
     """ChatGPT's call endpoint answers ``chatgpt_status`` with its voice-limit notice; the API
     answers with an SDP answer. Returns the URLs dialled, in order."""

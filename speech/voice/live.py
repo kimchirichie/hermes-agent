@@ -97,7 +97,8 @@ GPT_LIVE_VOICES = (
     "bossa", "tempo", "beacon", "delta", "cinder",
 )
 
-_voice_section = voice_section
+def _voice_section() -> dict[str, Any]:
+    return voice_section()
 
 
 def _gpt_live_block(voice: dict[str, Any]) -> dict[str, Any]:
@@ -349,9 +350,9 @@ def _chatgpt_voice(live: dict[str, Any]) -> str:
     return voice if voice in CHATGPT_LIVE_VOICES else ""
 
 
-def live_instructions(live: Optional[dict[str, Any]] = None, voice: Optional[dict[str, Any]] = None) -> str:
-    """The live persona plus the user's ``voice.instructions`` (every voice conversation) and
-    ``voice.gpt_live.instructions_file`` / ``voice.gpt_live.instructions`` (this mode only)."""
+def _custom_live_instructions(live: Optional[dict[str, Any]] = None, voice: Optional[dict[str, Any]] = None) -> str:
+    """Only the profile's custom ``voice.instructions`` + ``voice.gpt_live.instructions_file`` /
+    ``voice.gpt_live.instructions`` (omitting ``LIVE_PERSONA``)."""
     voice = voice if voice is not None else _voice_section()
     live = live if live is not None else _live_section(voice)
     extra = ""
@@ -361,7 +362,14 @@ def live_instructions(live: Optional[dict[str, Any]] = None, voice: Optional[dic
     if not extra:
         extra = str(live.get("instructions") or "").strip()
     extras = [voice_instructions(voice), extra]
-    return "\n\n".join([LIVE_PERSONA, *(item for item in extras if item)])
+    return "\n\n".join(item for item in extras if item)
+
+
+def live_instructions(live: Optional[dict[str, Any]] = None, voice: Optional[dict[str, Any]] = None) -> str:
+    """The live persona plus the user's ``voice.instructions`` (every voice conversation) and
+    ``voice.gpt_live.instructions_file`` / ``voice.gpt_live.instructions`` (this mode only)."""
+    custom = _custom_live_instructions(live, voice)
+    return f"{LIVE_PERSONA}\n\n{custom}" if custom else LIVE_PERSONA
 
 
 def gpt_live_status(voice: dict[str, Any]) -> dict[str, Any]:
@@ -429,17 +437,29 @@ def build_session_config(history: Optional[list] = None, kind: Optional[str] = N
 def _chatgpt_call(cred: LiveCredential, sdp_offer: str, history: Optional[list], timeout_s: float) -> dict[str, Any]:
     """The subscription call: a JSON offer in, the SDP answer as the body, the call id in
     ``Location`` (``/v1/live/rtc_…``). Returned in the API's ``/live/sessions`` shape."""
+    voice_cfg = _voice_section()
+    live_cfg = _live_section(voice_cfg)
     session = build_session_config(history, cred.kind)
     # ChatGPT's frameless_bidi media server accepts the SDP offer but silently stalls ICE/DTLS
     # if delegation carries extra keys like acknowledgement_delay_ms.
     session["delegation"] = {"type": "client"}
-    voice = _chatgpt_voice(_live_section())
+    voice = _chatgpt_voice(live_cfg)
     if voice:
         session["audio"]["output"]["voice"] = voice
     else:
         session.pop("audio")
-    if "input" in session:
-        session["initial_items"] = session.pop("input")
+    initial_items = list(session.pop("input", None) or [])
+    # ChatGPT's codex realtime endpoint ignores session["instructions"] and locks its built-in
+    # prompt, so inject the profile's custom persona/vocabulary as an initial developer item.
+    custom = _custom_live_instructions(live_cfg, voice_cfg)
+    if custom:
+        initial_items.insert(0, {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": custom}],
+        })
+    if initial_items:
+        session["initial_items"] = initial_items
     call_id = str(uuid.uuid4())
     req = urllib.request.Request(
         f"{cred.base_url}/realtime/calls?{_CHATGPT_CALL_QUERY}", method="POST",
