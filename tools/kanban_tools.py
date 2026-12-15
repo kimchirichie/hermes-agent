@@ -1207,6 +1207,55 @@ def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
         return session_id if state.sessions.get(session_id) else None
 
 
+def _enforce_experiment_worker_wip_cap(
+    conn: Any,
+    *,
+    created_by: str,
+    assignee: str,
+    title: str,
+    idempotency_key: Optional[str],
+) -> None:
+    """Enforce deterministic slow-lane experiment WIP cap on GM-created exp: worker cards.
+
+    Fast-lane bugs, PR revisions, and Rick feature requests (no exp: prefix) are never gated here.
+    """
+    if not str(created_by or "").strip().lower().startswith("gm-"):
+        return
+    ikey_s = str(idempotency_key or "").strip()
+    title_u = str(title or "").strip().upper()
+    is_exp = ikey_s.lower().startswith("exp:") or title_u.startswith(("[EXP]", "[EXP:"))
+    if not is_exp:
+        return
+    if ikey_s:
+        existing = conn.execute(
+            "SELECT id FROM tasks WHERE idempotency_key = ? LIMIT 1", (ikey_s,)
+        ).fetchone()
+        if existing is not None:
+            return
+    try:
+        cap = int(os.environ.get("HERMES_MAX_OPEN_EXP_WORKER_CARDS", "2"))
+    except ValueError:
+        cap = 2
+    if cap <= 0:
+        return
+    rows = conn.execute(
+        "SELECT id FROM tasks WHERE assignee = ? "
+        "AND status IN ('todo', 'ready', 'running', 'review') "
+        "AND (LOWER(COALESCE(idempotency_key, '')) LIKE 'exp:%' "
+        "     OR UPPER(LTRIM(COALESCE(title, ''))) LIKE '[EXP]%' "
+        "     OR UPPER(LTRIM(COALESCE(title, ''))) LIKE '[EXP:%')",
+        (assignee,),
+    ).fetchall()
+    open_ids = [str(r[0]) for r in rows]
+    _check(
+        len(open_ids) < cap,
+        f"experiment worker WIP cap reached for {assignee}: {len(open_ids)}/{cap} open exp: "
+        f"cards ({', '.join(open_ids)}). Wait for an in-flight experiment card to finish before "
+        "opening another; routine store bugs and Rick feature requests belong in the fast lane "
+        "without an exp: prefix.",
+    )
+
+
 @_kanban_handler("kanban_create")
 def _handle_create(args: dict, **kw) -> str:
     """Create a (child) task; orchestrator workers use this to fan out."""
@@ -1251,6 +1300,14 @@ def _handle_create(args: dict, **kw) -> str:
             if (workspace_kind is None and workspace_path is None) or same_dir_workspace(
                     workspace_kind, workspace_path, self_task.workspace_kind, self_task.workspace_path):
                 project_id, project_source_task_id = self_task.project_id, self_task.id
+        created_by = _persisted_identity()
+        _enforce_experiment_worker_wip_cap(
+            conn,
+            created_by=created_by,
+            assignee=str(assignee),
+            title=str(title),
+            idempotency_key=args.get("idempotency_key"),
+        )
         new_tid = kb.create_task(
             conn, title=_redact(str(title).strip()), body=_redact_opt(args.get("body")),
             assignee=str(assignee),
@@ -1268,7 +1325,7 @@ def _handle_create(args: dict, **kw) -> str:
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
             completion_contract=args.get("completion_contract"),
             initial_status=str(args.get("initial_status") or "running"),
-            created_by=_persisted_identity(), session_id=session_id)
+            created_by=created_by, session_id=session_id)
         landed = _fields(kb.get_task(conn, new_tid), _CREATED_FIELDS)
         wait = [e for e in kb.list_events(conn, new_tid) if e.kind == "dependency_wait"]
         gate = {"gated": True, "gated_by": wait[-1].payload["parent"]} if wait else {"gated": False}
