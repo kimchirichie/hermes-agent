@@ -470,6 +470,20 @@ def begin_iteration(
             interrupted = True
             _turn_exit_reason = _PAUSE_REASON
             return _verdict("break")
+        # Ephemeral Spark preemption: pause in-place while higher-priority Tier 0/1 work runs,
+        # without canceling any in-flight call or requeuing the card.
+        from hermes_cli.spark_preemption import wait_if_yielding
+        _yield_outcome = wait_if_yielding(agent, os.environ["HERMES_KANBAN_TASK"])
+        if _yield_outcome == "restart_pause":
+            pause_run(messages)
+            interrupted = True
+            _turn_exit_reason = _PAUSE_REASON
+            return _verdict("break")
+        if _yield_outcome == "interrupted":
+            interrupted = True
+            _issuer = interrupt_issuer(agent)
+            _turn_exit_reason = f"interrupted_by_system({_issuer})" if _issuer else "interrupted_by_user"
+            return _verdict("break")
 
     # Aggregate input budget for detached auxiliary forks bounds the whole review, not
     # each request; checked between iterations so the crossing request's writes landed.
