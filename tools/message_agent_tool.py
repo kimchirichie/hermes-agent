@@ -88,18 +88,32 @@ def message_agent_tool_schema() -> dict:
     }
 
 
+def _is_kanban_turn(agent: Any) -> bool:
+    if str(getattr(agent, "platform", "") or "").strip().lower() == "kanban":
+        return True
+    if str(getattr(agent, "_session_source", "") or "").strip().lower() == "kanban":
+        return True
+    return bool(getattr(agent, "_kanban_task_id", None))
+
+
 def message_agent_authorized(agent: Any) -> bool:
-    """The ``message_agent`` gate: a protocol-enabled agent whose session is a managed
-    Bot-Mode canonical Bot Chat. Session-stable, so it is prompt-cache safe to re-evaluate
-    on every tool-snapshot rebuild. Never raises."""
+    """The ``message_agent`` gate: a protocol-enabled agent on a Bot-Mode-managed install whose
+    session is either the canonical Bot Chat or an opted-in kanban turn (``bot_chat.allow_in_kanban``),
+    and whose ``bot_chat.allowed_targets`` is not explicitly empty. Session-stable for prompt caching.
+    Never raises."""
     try:
         if not getattr(agent, "_bot_mode_protocol", True):
             return False
-        from bots.roster_probe import BOT_CHAT_TITLE, is_bot_mode_managed
+        from bots.roster_probe import BOT_CHAT_TITLE, bot_chat_policy, is_bot_mode_managed
 
+        home = _agent_home(agent)
+        policy = bot_chat_policy(home)
+        if policy.allowed_targets is not None and len(policy.allowed_targets) == 0:
+            return False
+        in_scope = _session_title(agent) == BOT_CHAT_TITLE or (policy.allow_in_kanban and _is_kanban_turn(agent))
         # Managed-install check, NOT section non-emptiness: a SOUL.md carrying the
         # legacy protocol text gets an empty section but must still get the tool.
-        return _session_title(agent) == BOT_CHAT_TITLE and is_bot_mode_managed(_agent_home(agent))
+        return in_scope and is_bot_mode_managed(home)
     except Exception:  # pragma: no cover — must never break a turn
         logger.debug("message_agent_authorized failed", exc_info=True)
         return False
@@ -161,11 +175,15 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
     try:
         from bots.roster_probe import (
             BOT_CHAT_TITLE, NO_REPLY_MARKER, _display_name, _handle, _hermes_root, _peers,
-            _profile_name as _self_profile_name, _roster, is_bot_mode_managed,
+            _profile_name as _self_profile_name, _roster, bot_chat_policy, is_bot_mode_managed,
         )
 
-        if _session_title(agent) != BOT_CHAT_TITLE:
-            return _err("message_agent is only available in a Bot Mode 'Bot Chat' session. "
+        policy = bot_chat_policy(home)
+        if policy.allowed_targets is not None and len(policy.allowed_targets) == 0:
+            return _err("target_not_whitelisted: outbound Bot Chat is disabled for this profile (bot_chat.allowed_targets is empty).")
+        in_scope = _session_title(agent) == BOT_CHAT_TITLE or (policy.allow_in_kanban and _is_kanban_turn(agent))
+        if not in_scope:
+            return _err("message_agent is only available in a Bot Mode 'Bot Chat' session (or kanban when bot_chat.allow_in_kanban is true). "
                         "This session is not one; do not retry.")
         if not is_bot_mode_managed(home):
             return _err("This install is not Bot-Mode-managed (no bot roster); "
@@ -177,9 +195,10 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
 
     root, me = _hermes_root(Path(home)), _self_profile_name(Path(home))
     roster_homes = dict(_roster(root))
-    peers = _peers(root)
+    peers = _peers(root) if policy.allow_peers else []
+    teammates = [_handle(n, list(roster_homes)) for n in roster_homes if n != me and policy.allows_target(n)]
     sender = Sender(home=home, root=root, me=me, roster_homes=roster_homes, peers=peers,
-                    teammates=[_handle(n, list(roster_homes)) for n in roster_homes if n != me], task_id=task_id, agent=agent)
+                    teammates=teammates, task_id=task_id, agent=agent)
     if str(cancel or "").strip():
         from bots.dm_coordination import cancel_own_delivery
 

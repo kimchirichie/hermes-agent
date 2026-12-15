@@ -128,18 +128,27 @@ def _dispatch(raw_target: str, content: str, sender: Sender, *, wake: Any) -> st
     """Resolve one target and hand ``content`` to its transport. ``wake`` is how the reply comes
     back: ``"notify"`` (a tracked runner whose completion wakes the sender), ``"none"`` (notify-only:
     nothing waits), or a list collecting the runner commands one fan-out runner joins."""
-    from bots.roster_probe import _handle, _profile_name as _self_profile_name
+    from bots.roster_probe import _handle, _profile_name as _self_profile_name, bot_chat_policy
     from bots.relay import _hermes_cli
 
     root, me, roster_homes, peers = sender.root, sender.me, sender.roster_homes, sender.peers
+    sender_policy = bot_chat_policy(Path(sender.home), root=root)
     roster = list(roster_homes)
     delivery = dict(task_id=sender.task_id, agent=sender.agent, wake=wake)
     # Attribution for the recipient's memory hooks; the text prefix stays the human-facing signature.
     author = {"id": f"bot:{me}", "name": _handle(me, roster), "is_bot": True, **sender.chain}
 
+    def _not_whitelisted(reason: str = "target_not_whitelisted") -> str:
+        payload = {"error": reason, "target": raw_target}
+        if reason == "target_not_whitelisted" and sender_policy.allowed_targets is not None:
+            payload["allowed_targets"] = sorted(sender_policy.allowed_targets)
+        return json.dumps(payload)
+
     # Peer target: '<peer>/<agent>' or a bare registered peer name.
     peer_match = _PEER_TARGET_RE.match(raw_target)
     if peer_match or raw_target.lower() in peers:
+        if not sender_policy.allow_peers:
+            return _not_whitelisted("target_not_whitelisted")
         peer_name, peer_profile = peer_match.groups() if peer_match else (raw_target.lower(), None)
         if peer_name not in peers:
             return sender.roster_err(f"No registered peer named '{peer_name}'.")
@@ -176,6 +185,8 @@ def _dispatch(raw_target: str, content: str, sender: Sender, *, wake: Any) -> st
     # hands out for a colliding row, and stamps on replies. Resolved locally first, a local bot whose friendly
     # name slugs to 'hermes-mini' captured it. An '@' name no connection answers to still resolves locally.
     if "@" in raw_target.strip().lstrip("@"):
+        if not sender_policy.allow_relay:
+            return _not_whitelisted("target_not_whitelisted")
         # The sender's own relay folder, as below: the default's would relay a named bot's DM as the default.
         relayed = _try_relay_delivery(Path(sender.home), raw_target, content, me, **delivery)
         if relayed is not None:
@@ -189,14 +200,22 @@ def _dispatch(raw_target: str, content: str, sender: Sender, *, wake: Any) -> st
         # Unknown locally, or same-name target on ANOTHER connection (this gateway's 'default'
         # messaging the cloud 'default'): every Desktop-connected gateway is reachable via the
         # relay roster, so try that before reporting a resolution failure / self-message.
-        relayed = _try_relay_delivery(Path(sender.home), raw_target, content, me, **delivery)
-        if relayed is not None:
-            return relayed
+        if sender_policy.allow_relay:
+            relayed = _try_relay_delivery(Path(sender.home), raw_target, content, me, **delivery)
+            if relayed is not None:
+                return relayed
+        elif resolved is None and sender_policy.allowed_targets is not None:
+            return _not_whitelisted("target_not_whitelisted")
         if resolved == me:
             return _err("You can't message yourself. Pick a teammate from the roster.")
         return sender.roster_err(f"No teammate named '{raw_target}' on this install, on a connected "
                                  "machine, or on a registered peer. Pick a name from the roster "
                                  "(roles are listed in your system prompt).")
+    if not sender_policy.allows_target(resolved):
+        return _not_whitelisted("target_not_whitelisted")
+    target_policy = bot_chat_policy(roster_homes[resolved], root=root)
+    if not target_policy.allows_sender(me):
+        return _not_whitelisted("sender_not_whitelisted")
     if (getattr(sender.agent, "_turn_author", None) or {}).get("id") == f"bot:{resolved}":
         # One reply path (#95074): this turn answers @resolved's delivery, whose runner carries the
         # final response back. A second DM races it and lands in their chat as a separate turn.
