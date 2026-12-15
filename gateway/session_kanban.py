@@ -401,6 +401,7 @@ def _run_worker_turns(agent, frame, history):
     provider = getattr(agent, 'provider', None)
     model = getattr(agent, 'model', None)
     preflight = False
+    harness = ''
     phase = {'turn_started': False}
     try:
         result = _run_task_turns(agent, frame, history, context, phase)
@@ -428,6 +429,10 @@ def _run_worker_turns(agent, frame, history):
         if flags.get('credentials_rate_limited'):
             failure_reason, failure_resets_at = _credential_failure_meta(exc)
         last_output = f'{type(exc).__name__}: {exc}'[:500]
+        # A harness condition (the outbox bound, a refused store) is not the card's work: name it
+        # on the attempt so the reclaim books it as a harness fault the blocked sweep can classify.
+        from agent.runtime_session_store import harness_fault
+        harness = harness_fault(exc)
         preflight = not phase['turn_started']
         raise
     finally:
@@ -439,7 +444,7 @@ def _run_worker_turns(agent, frame, history):
         _record_worker_result(
             context, code, last_output, steer,
             failure_reason=failure_reason, failure_resets_at=failure_resets_at,
-            failure_resets_at_cleared=cleared, preflight=preflight, provider=provider, model=model,
+            failure_resets_at_cleared=cleared, preflight=preflight, harness=harness, provider=provider, model=model,
         )
 
 
@@ -464,7 +469,7 @@ def record_start_failure(frame, exc):
 
 def _record_worker_result(
     context, code, last_output, pending_steer=None, *,
-    preflight=False, failure_reason=None, failure_resets_at=None, failure_resets_at_cleared=False,
+    preflight=False, harness='', failure_reason=None, failure_resets_at=None, failure_resets_at_cleared=False,
     provider=None, model=None,
 ):
     _TURNS_DONE.set()
@@ -496,6 +501,11 @@ def _record_worker_result(
             # result in the immutable attempt event stream instead.
             if preflight:
                 payload['preflight'] = True
+            if harness:
+                # ``harness: outbox_full`` — the death was the persistence harness's, not the
+                # card's work. The reclaim books it so the block reason names the fault instead
+                # of the un-classifiable ``managed_worker_failed``.
+                payload['harness'] = harness
             kb._append_event(conn, context['task_id'], 'worker_result', payload, run_id=context['run_id'])
 
 
