@@ -281,3 +281,51 @@ def test_gateway_session_bot_deliver_enforces_inbound_whitelist_for_bots_only(tm
         _run_deliver(didi_home, None)
     with pytest.raises(RuntimeError, match="REACHED_MAILBOX"):
         _run_deliver(didi_home, {"id": "user:rick", "name": "Rick", "is_bot": False})
+
+
+def test_managed_kanban_session_source_and_prompt_injection(tmp_path: Path) -> None:
+    """Managed gateway kanban turns set platform='cli' and session.source='kanban'."""
+    from agent.system_prompt import _bot_mode_parts
+
+    fleet = _setup_fleet(tmp_path)
+
+    def _managed_agent(home: Path, source: str, title: str = "gm-oap-agenda 2026-12-15") -> SimpleNamespace:
+        sessions = SimpleNamespace(
+            get_title=lambda _sid: title,
+            get=lambda _sid: SimpleNamespace(source=source),
+        )
+        return SimpleNamespace(
+            _bot_mode_protocol=True,
+            _session_title_hint=title,
+            session_id="local-kanban-1",
+            platform="cli",
+            persistence=SimpleNamespace(scope=SimpleNamespace(profile_dir=home), sessions=sessions),
+            _session_db=SimpleNamespace(
+                db_path=home / "state.db",
+                get_session=lambda _sid: {"source": source},
+                get_session_title=lambda _sid: title,
+            ),
+            tools=[],
+        )
+
+    oap_kanban = _managed_agent(fleet["gm-oap"], source="kanban")
+    assert message_agent_authorized(oap_kanban) is True
+    with patch("agent.system_prompt._agent_home", return_value=fleet["gm-oap"]):
+        parts = _bot_mode_parts(oap_kanban)
+    assert len(parts) == 1
+    assert "mumu" in parts[0]
+    assert "gm-cs" not in parts[0]
+    assert "didi" not in parts[0]
+    assert not getattr(oap_kanban, "_bot_chat_timeless_prompt", False)
+
+    # Plain CLI session (not kanban, not Bot Chat) must stay unauthorized
+    oap_cli = _managed_agent(fleet["gm-oap"], source="cli", title="Interactive CLI")
+    assert message_agent_authorized(oap_cli) is False
+    with patch("agent.system_prompt._agent_home", return_value=fleet["gm-oap"]):
+        assert _bot_mode_parts(oap_cli) == []
+
+    # Worker with allow_in_kanban=false stays unauthorized even on source='kanban'
+    worker_kanban = _managed_agent(fleet["oap-worker"], source="kanban", title="Worker build")
+    assert message_agent_authorized(worker_kanban) is False
+    with patch("agent.system_prompt._agent_home", return_value=fleet["oap-worker"]):
+        assert _bot_mode_parts(worker_kanban) == []
