@@ -160,6 +160,13 @@ def build_request_payload(
         _set_extra_header(api_kwargs, "X-OpenRouter-Cache", "false")
     _apply_user_turn_request_headers(agent, api_kwargs)
     try:
+        from hermes_cli.spark_preemption import is_spark_model, resolve_priority_tier
+
+        if is_spark_model(getattr(agent, "model", None)):
+            _set_extra_header(api_kwargs, "X-Hermes-Priority", str(resolve_priority_tier(agent)))
+    except Exception:
+        pass
+    try:
         from hermes_cli.middleware import apply_llm_request_middleware
 
         _llm_request_mw = apply_llm_request_middleware(
