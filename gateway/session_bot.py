@@ -898,6 +898,14 @@ def _pin_conflict(authority, ref, live, entry, pinned):
 async def _deliver(connection, params):
     authority, actor = connection.authority, connection.actor
     home, key, message, author, category = _delivery_params(authority, actor, params)
+    if isinstance(author, dict) and author.get('is_bot'):
+        from bots.roster_probe import bot_chat_policy
+        target_policy = bot_chat_policy(home)
+        if target_policy.allowed_senders is not None:
+            raw_id = str(author.get('id') or '').strip()
+            sender_key = raw_id.removeprefix('bot:').lower() if raw_id.startswith('bot:') else raw_id.lower()
+            if not sender_key or not target_policy.allows_sender(sender_key):
+                raise AuthorityRefusal('sender_not_whitelisted')
     identity = (message, author, category)
     authority._require_admission_open()
     async with mailbox_lock(authority):

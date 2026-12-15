@@ -17,6 +17,7 @@ import os
 import re
 import threading
 from collections.abc import Collection
+from dataclasses import dataclass
 from pathlib import Path
 
 from hermes_constants import profile_layout_name, profile_layout_root
@@ -134,6 +135,105 @@ def _bots_meta(data: dict | None) -> dict | None:
 
 def _is_bot_managed(profile_dir: Path) -> bool:
     return _bots_meta(_read_yaml_dict(profile_dir / "profile.yaml", "hermes-bots")) is not None
+
+
+@dataclass(frozen=True)
+class BotChatPolicy:
+    """Per-profile Bot Chat access policy read from ``<profile_dir>/config.yaml`` (``bot_chat:``).
+
+    ``allowed_targets`` / ``allowed_senders``:
+      - ``None``: omitted/null -> legacy unrestricted behavior.
+      - ``frozenset()``: empty list or malformed config -> fail-closed deny all.
+      - non-empty ``frozenset[str]``: canonical profile folder ids allowed.
+    """
+
+    allowed_targets: frozenset[str] | None = None
+    allowed_senders: frozenset[str] | None = None
+    allow_in_kanban: bool = False
+    allow_peers: bool = True
+    allow_relay: bool = True
+
+    def allows_target(self, profile_id: str) -> bool:
+        return self.allowed_targets is None or profile_id in self.allowed_targets
+
+    def allows_sender(self, sender_id: str) -> bool:
+        return self.allowed_senders is None or sender_id in self.allowed_senders
+
+    def fingerprint_dict(self) -> dict:
+        return {
+            "allowed_targets": None if self.allowed_targets is None else sorted(self.allowed_targets),
+            "allowed_senders": None if self.allowed_senders is None else sorted(self.allowed_senders),
+            "allow_in_kanban": self.allow_in_kanban,
+            "allow_peers": self.allow_peers,
+            "allow_relay": self.allow_relay,
+        }
+
+
+_FAIL_CLOSED_BOT_CHAT_POLICY = BotChatPolicy(
+    allowed_targets=frozenset(),
+    allowed_senders=frozenset(),
+    allow_in_kanban=False,
+    allow_peers=False,
+    allow_relay=False,
+)
+
+
+def _normalize_profile_list(raw: object, names: Collection[str]) -> frozenset[str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        return frozenset()
+    out: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            return frozenset()
+        cleaned = item.strip().lstrip("@").lower()
+        if not cleaned:
+            continue
+        out.add(cleaned if "/" in cleaned else _profile_for_handle(cleaned, names))
+    return frozenset(out)
+
+
+def bot_chat_policy(profile_dir: str | os.PathLike | None = None, *, root: Path | None = None) -> BotChatPolicy:
+    """Read ``bot_chat:`` whitelist policy for ``profile_dir``. Fails closed on malformed config."""
+    home = _resolve_home(profile_dir)
+    cfg_path = home / "config.yaml"
+    if not cfg_path.is_file():
+        return BotChatPolicy()
+    try:
+        raw_text = cfg_path.read_text(encoding="utf-8-sig", errors="replace")
+    except Exception:
+        return _FAIL_CLOSED_BOT_CHAT_POLICY
+    if "bot_chat:" not in raw_text:
+        return BotChatPolicy()
+    try:
+        import hermes_yaml as yaml
+
+        data = yaml.safe_load(raw_text)
+    except Exception:
+        return _FAIL_CLOSED_BOT_CHAT_POLICY
+    if not isinstance(data, dict):
+        return _FAIL_CLOSED_BOT_CHAT_POLICY
+    if "bot_chat" not in data or data["bot_chat"] is None:
+        return BotChatPolicy()
+    block = data["bot_chat"]
+    if not isinstance(block, dict):
+        return _FAIL_CLOSED_BOT_CHAT_POLICY
+    r_root = root if root is not None else _hermes_root(home)
+    names = [name for name, _d in _roster(r_root)]
+    allowed_targets = _normalize_profile_list(block.get("allowed_targets"), names) if "allowed_targets" in block else None
+    allowed_senders = _normalize_profile_list(block.get("allowed_senders"), names) if "allowed_senders" in block else None
+    allow_in_kanban = block.get("allow_in_kanban") is True
+    default_remote = allowed_targets is None
+    allow_peers = (block["allow_peers"] is True) if "allow_peers" in block else default_remote
+    allow_relay = (block["allow_relay"] is True) if "allow_relay" in block else default_remote
+    return BotChatPolicy(
+        allowed_targets=allowed_targets,
+        allowed_senders=allowed_senders,
+        allow_in_kanban=allow_in_kanban,
+        allow_peers=allow_peers,
+        allow_relay=allow_relay,
+    )
 
 
 def _any_managed(root: Path) -> bool:
@@ -304,9 +404,17 @@ def _build_section(home: Path) -> str:
     if not _any_managed(root):
         return identity.rstrip()
 
+    policy = bot_chat_policy(home, root=root)
+    if policy.allowed_targets is not None and len(policy.allowed_targets) == 0:
+        return ""
+
     roster = _roster(root)
     names = [name for name, _d in roster]
-    roster_lines = [_bullet(f"@{_handle(name, names)}", _profile_role(d)) for name, d in roster if name != me]
+    roster_lines = [
+        _bullet(f"@{_handle(name, names)}", _profile_role(d))
+        for name, d in roster
+        if name != me and policy.allows_target(name)
+    ]
     roster_block = "\n".join(roster_lines) or "- (no teammates yet)"
 
     return (
@@ -339,8 +447,8 @@ def _build_section(home: Path) -> str:
         "no acknowledgement ping-pong.\n"
         f"You are `@{_handle(me, names)}` for routing. Your teammates (live roster):\n"
         f"{roster_block}"
-        + _remote_paragraph(home)
-        + _peer_paragraph(root)
+        + (_remote_paragraph(home) if policy.allow_relay else "")
+        + (_peer_paragraph(root) if policy.allow_peers else "")
     )
 
 
@@ -480,6 +588,7 @@ def capability_fingerprint(home: str | os.PathLike | None = None) -> str:
     surface["remote_roster"] = sorted(
         f"{r['connection_id']}:{r['profile']}:{r['title']}" for r in _remote_roster(resolved)
     )
+    surface["bot_chat_policy"] = _swallow(lambda: bot_chat_policy(resolved, root=root).fingerprint_dict(), {})
     return _swallow(
         lambda: hashlib.sha256(json.dumps(surface, sort_keys=True).encode("utf-8")).hexdigest()[:12],
         "unavailable",
