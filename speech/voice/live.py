@@ -419,7 +419,7 @@ def build_session_config(history: Optional[list] = None, kind: Optional[str] = N
         "model": live_model(live, kind),
         "instructions": live_instructions(live, voice),
         "audio": {"output": {"voice": _voice_param(live)}},
-        "delegation": {"type": "client", "acknowledgement_delay_ms": ACKNOWLEDGEMENT_DELAY_MS},
+        "delegation": {"type": "client"},
     }
     if history:
         config["input"] = history
@@ -430,6 +430,9 @@ def _chatgpt_call(cred: LiveCredential, sdp_offer: str, history: Optional[list],
     """The subscription call: a JSON offer in, the SDP answer as the body, the call id in
     ``Location`` (``/v1/live/rtc_…``). Returned in the API's ``/live/sessions`` shape."""
     session = build_session_config(history, cred.kind)
+    # ChatGPT's frameless_bidi media server accepts the SDP offer but silently stalls ICE/DTLS
+    # if delegation carries extra keys like acknowledgement_delay_ms.
+    session["delegation"] = {"type": "client"}
     voice = _chatgpt_voice(_live_section())
     if voice:
         session["audio"]["output"]["voice"] = voice

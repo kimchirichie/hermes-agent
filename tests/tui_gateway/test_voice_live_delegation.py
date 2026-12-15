@@ -75,9 +75,8 @@ class TestSessionCreation:
         assert captured["url"] == "https://api.example/v1/live/sessions"
         assert captured["auth"] == "Bearer sk-test"
         session = captured["body"]["session"]
-        assert session["delegation"] == {
-            "type": "client", "acknowledgement_delay_ms": voice_live.ACKNOWLEDGEMENT_DELAY_MS}
-        assert 0 <= voice_live.ACKNOWLEDGEMENT_DELAY_MS <= 800, "GPT-Live rejects acknowledgement_delay_ms above 800 with a 400"
+        assert session["delegation"] == {"type": "client"}
+        assert "acknowledgement_delay_ms" not in session["delegation"]
         assert session["audio"]["output"]["voice"] == "willow"
         assert session["instructions"].endswith("Speak Spanish.")
         assert session["input"][0]["role"] == "user"
