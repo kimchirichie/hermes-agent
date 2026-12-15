@@ -298,7 +298,7 @@ def _run_worker_turns(agent, frame, history):
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
-    code, last_output, steer, preflight = 1, '', None, False
+    code, last_output, steer, preflight, harness = 1, '', None, False, ''
     # Did this attempt ever reach the model? A failure raised before the first turn is a
     # pre-flight fault (unknown skill, unreadable workspace, agent construction): the same
     # input produces the same exception, so the dispatcher must not retry it forever.
@@ -321,10 +321,14 @@ def _run_worker_turns(agent, frame, history):
         # Record it as the attempt's last output: the reclaim books that text on the board,
         # and without it the only trace was a traceback in the profile log.
         last_output = f'{type(exc).__name__}: {exc}'[:500]
+        # A harness condition (the outbox bound, a refused store) is not the card's work: name it
+        # on the attempt so the reclaim books it as a harness fault the blocked sweep can classify.
+        from agent.runtime_session_store import harness_fault
+        harness = harness_fault(exc)
         preflight = not phase['turn_started']
         raise
     finally:
-        _record_worker_result(context, code, last_output, steer, preflight=preflight)
+        _record_worker_result(context, code, last_output, steer, preflight=preflight, harness=harness)
 
 
 def record_start_failure(frame, exc):
@@ -338,7 +342,7 @@ def record_start_failure(frame, exc):
                           preflight=True)
 
 
-def _record_worker_result(context, code, last_output, pending_steer=None, *, preflight=False):
+def _record_worker_result(context, code, last_output, pending_steer=None, *, preflight=False, harness=''):
     _TURNS_DONE.set()
     import os
     from hermes_cli.kanban_db_connect import connect_closing
@@ -355,6 +359,11 @@ def _record_worker_result(context, code, last_output, pending_steer=None, *, pre
                 # The attempt never reached the model: the reclaim reads this to park a card
                 # that keeps dying on its own configuration instead of retrying it forever.
                 payload['preflight'] = True
+            if harness:
+                # ``harness: outbox_full`` — the death was the persistence harness's, not the
+                # card's work. The reclaim books it so the block reason names the fault instead
+                # of the un-classifiable ``managed_worker_failed``.
+                payload['harness'] = harness
             kb._append_event(conn, context['task_id'], 'worker_result', payload, run_id=context['run_id'])
 
 

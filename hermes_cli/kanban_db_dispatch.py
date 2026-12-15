@@ -1135,6 +1135,14 @@ class _DeadWorker:
     Set by the reclaim from the run's own ``worker_result``; see ``_preflight_attempt``.
     """
 
+    harness: str = ""
+    """``harness: <code>`` when the attempt's own ``worker_result`` named a harness condition
+    (``outbox_full``: the worker's persistence journal hit its bound). The card's work was not
+    implicated, so the run is still booked ``crashed`` (it did not finish) but the error text
+    and the block reason NAME the harness fault, which is what the blocked sweep reads to
+    classify it instead of reporting ``no reason recorded``.
+    """
+
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
@@ -1286,6 +1294,32 @@ class _CrashSweep:
     exited_hook_payloads: list[dict] = field(default_factory=list)
 
 
+def _harness_attempt(conn: sqlite3.Connection, row, pid: int, dead: _DeadWorker) -> None:
+    """Name a harness fault on the booking when the attempt's own result recorded one.
+
+    A managed worker that dies of ``outbox_full`` used to reach the board as a bare
+    ``managed worker lost: managed_worker_failed`` — a crash with no classifiable reason, so the
+    card burned its retry budget and parked with nothing the blocked sweep could route on. The
+    attempt's ``worker_result`` now carries ``harness: <code>``; this folds it into the error text
+    and the event payload so the run, the card's ``last_failure_error`` and the ``gave_up`` block
+    reason all name it. The booking itself stays ``crashed`` (the attempt did not finish).
+
+    Best-effort, like ``_preflight_attempt``: an unreadable field leaves the ordinary booking.
+    """
+    from hermes_cli.kanban_owner_recovery import managed_run_harness
+    try:
+        fault = managed_run_harness(conn, row["id"], pid, row["claim_lock"])
+    except (sqlite3.Error, TypeError, ValueError):
+        return
+    if not fault:
+        return
+    dead.harness = fault
+    dead.event_payload["harness"] = fault
+    # Before the worker's own words (the stored error is capped, and its output can be long).
+    head, sep, output = dead.error_text.partition(WORKER_OUTPUT_SEP)
+    dead.error_text = f"{head} [{fault}]{sep}{output}"
+
+
 def _preflight_attempt(conn: sqlite3.Connection, row, pid: int, dead: _DeadWorker) -> None:
     """Mark a death that happened BEFORE the attempt's first turn — and fast.
 
@@ -1359,6 +1393,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board,
                                          conn=conn, run_id=_kb._row_get(row, "current_run_id"))
             apply_attempt_note(conn, row["id"], pid, dead)
+            _harness_attempt(conn, row, pid, dead)
             _preflight_attempt(conn, row, pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
@@ -1495,6 +1530,14 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 extra["sticky"] = True
             limit = None
             block_kind = None
+            if dead.harness:
+                # The persistence harness failed the attempt (``outbox_full``), not the card's work.
+                # The ordinary retry budget still applies (a chunked retry has a real chance now),
+                # but when it trips the card parks typed ``transient`` — "infrastructure, may
+                # clear" — and the ``gave_up`` payload names the harness code so the blocked sweep
+                # reports ``harness: outbox_full`` instead of "no reason recorded".
+                block_kind = "transient"
+                extra["harness"] = dead.harness
             if dead.preflight:
                 # Died before its first turn, fast. Nothing the worker did is being retried, so
                 # the budget it deserves is small: one attempt when the fault is a function of
@@ -1623,6 +1666,8 @@ def _record_task_failure(
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
     error = error[:500]
+    # The harness code (``harness: outbox_full``) the caller folded into its extra payload, if any.
+    harness = str((event_payload_extra or {}).get("harness") or "")
     with _kb.write_txn(conn):
         row = conn.execute(
             "SELECT consecutive_failures, status, max_retries, current_run_id "
@@ -1716,6 +1761,14 @@ def _record_task_failure(
         if event_payload_extra:
             payload.update(event_payload_extra)
         _kb._append_event(conn, task_id, "gave_up", payload, run_id=run_id)
+        if harness:
+            # The breaker's park carries no ``blocked`` event, and the blocked sweep reads the
+            # newest one for its "why" line. Record the harness fault there too, so the card does
+            # not surface as "no reason recorded" (the sweep prints the reason, not ``gave_up``).
+            _kb._append_event(conn, task_id, "blocked", {
+                "kind": block_kind, "reason": harness, "breaker": True,
+                "error_line": _failure_line(error),
+            }, run_id=run_id)
         return True
 
 

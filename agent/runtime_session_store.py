@@ -80,6 +80,24 @@ class WorkerPersistenceError(RuntimeError):
     pass
 
 
+class WorkerOutboxFull(WorkerPersistenceError):
+    """One operation's receipt would not fit the outbox bound: a throttle, not a fatal.
+
+    The journal is the replay record for an unacknowledged write, so it is bounded at
+    ``max_bytes`` — the same 4 MiB the owner's receipt accepts (``RECEIPT_PAYLOAD_MAX_BYTES``).
+    A single operation whose encoded journal exceeds that bound cannot be replayed even if it
+    were written, so it is refused BEFORE it is journaled, and the refusal names the size so
+    the next one can be sized. Nothing reached the owner and nothing is pending, so the store
+    can re-derive this: the failure is retryable (a later, smaller write proceeds), and it must
+    never take the worker down — a full buffer is backpressure, not a crash.
+    """
+
+    def __init__(self, entries, size, bound):
+        self.entries, self.size, self.bound = int(entries), int(size), int(bound)
+        noun = 'entry' if self.entries == 1 else 'entries'
+        super().__init__(f'outbox_full: {self.entries} pending {noun}, {self.size} bytes > {self.bound} bound')
+
+
 class WorkerRPCRefused(WorkerPersistenceError):
     """Refused before the request left this process, so nothing reached the owner.
 
@@ -91,6 +109,30 @@ class WorkerRPCRefused(WorkerPersistenceError):
 
 class WorkerOwnerUnavailable(WorkerPersistenceError):
     """Gateway discovery failed before a worker RPC request was sent."""
+
+
+# The persistence conditions a worker can hit that are the HARNESS's, not the card's work:
+# they say nothing about the turn's content and must be readable on the board as such.
+_HARNESS_CODES = ('outbox_full', 'outbox_in_use', 'outbox_closed', 'outbox_scope_mismatch',
+                  'unsafe_outbox', 'pending_receipt', 'synchronous_self_rpc')
+
+
+def harness_fault(exc):
+    """``'harness: <code>'`` when ``exc`` names a harness condition, else ``''``.
+
+    A card that dies of ``outbox_full`` used to reach the board as a bare
+    ``managed worker lost: managed_worker_failed``, which the blocked sweep could not classify.
+    The code travels on the attempt's ``worker_result`` so the dispatcher can book it as a harness
+    fault and name it in the block reason.
+    """
+    if isinstance(exc, WorkerOutboxFull):
+        return 'harness: outbox_full'
+    if isinstance(exc, WorkerPersistenceError):
+        text = str(exc)
+        for code in _HARNESS_CODES:
+            if text == code or text.startswith(code + ':') or text.startswith(code + ' '):
+                return f'harness: {code}'
+    return ''
 
 
 class WorkerReceiptTimeout(TimeoutError):
@@ -389,9 +431,14 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self._outbox_owner.close()
             raise WorkerPersistenceError('outbox_in_use')
         try:
+            oversized = self.path.exists() and self.path.stat().st_size > max_bytes
+            if oversized:
+                # An oversized journal cannot be replayed: the owner refuses a receipt over the
+                # same bound. Keep its bytes beside the live journal for a human and start a
+                # fresh one — a full buffer is a throttle, never a reason to kill the worker
+                # (which is what a raise here did: two multi-hour runs died this way).
+                self._quarantine_oversized()
             if self.path.exists():
-                if self.path.stat().st_size > max_bytes:
-                    raise WorkerPersistenceError('outbox_full')
                 self.journal = json.loads(self.path.read_text(encoding="utf-8-sig"))
                 reconciled = self.journal['scope'] != self.scope
                 if reconciled:
@@ -412,6 +459,24 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         except Exception:
             self._outbox_owner.close()
             raise
+
+    def _quarantine_oversized(self):
+        """Move an over-bound journal aside and leave a fresh empty one.
+
+        The journal is a replay record, so an oversized one is un-replayable (the owner refuses
+        any receipt over ``RECEIPT_PAYLOAD_MAX_BYTES``, the same bound). Preserve the bytes under
+        a timestamped name beside the live journal for a human to inspect, then start empty so the
+        worker keeps running instead of dying on open.
+        """
+        stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+        kept = self.path.with_name(f'pending.oversized-{stamp}.json')
+        try:
+            os.replace(self.path, kept)
+        except OSError:
+            logger.exception('worker outbox: could not quarantine %s; replacing it in place', self.path)
+            kept.unlink(missing_ok=True)
+        logger.warning('worker outbox %s exceeded %d bytes; quarantined as %s',
+                       self.path, self.max_bytes, kept)
 
     def _reconcile_adopted(self, adopted):
         """Carry a retained outbox across verified owner replacement.
@@ -449,8 +514,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         if len(encoded) > self.max_bytes:
             if admitting:
                 raise WorkerRPCRefused('outbox_full')
-            self._record_failure('outbox_full')
-            raise WorkerPersistenceError(self.failure)
+            # Nothing was written and nothing reached the owner: the journal on disk is unchanged
+            # and still holds exactly the previous pending set, so this refusal is re-derivable and
+            # must not poison the store. The next (smaller) write proceeds; the worker keeps running.
+            raise WorkerOutboxFull(len(journal['pending']), len(encoded), self.max_bytes)
         from utils import atomic_write_bytes
         # Owner-only journal (the dir is 0700 too); the rename and its directory entry are durable.
         atomic_write_bytes(self.path, encoded, tmp_prefix='.pending-', mode=0o600, fsync_dir=True)
@@ -462,7 +529,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     def _record_failure(self, exc):
         """Remember why writes stopped and whether a later call may re-probe (exc or its message)."""
         self.failure = str(exc)
-        self._failure_retryable = isinstance(exc, WorkerRPCRefused)
+        # Re-derivable refusals: a guard refusal never left this process (#139029), and an
+        # outbox-capacity refusal wrote nothing and reached no owner, so the journal on disk is
+        # still exactly the next thing that must land.
+        self._failure_retryable = isinstance(exc, (WorkerRPCRefused, WorkerOutboxFull))
 
     def _raise_if_failed(self):
         """Stop every later write on a failure, except one the store can re-derive (see class doc).
@@ -512,7 +582,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             except WorkerRPCRefused:
                 raise
             except WorkerPersistenceError as exc:
-                if str(exc) == 'outbox_full' and operation in _UNSENT_RELEASABLE:
+                if (isinstance(exc, WorkerOutboxFull) or str(exc) == 'outbox_full') and operation in _UNSENT_RELEASABLE:
                     # _save refused the candidate before writing it, so self.journal,
                     # next_sequence and pending are all untouched, the owner never saw
                     # this sequence, and the gate above proved failure was None. Restore
@@ -685,6 +755,42 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self.failure = None
             self._failure_retryable = False
 
+    def _encode_size(self, obj):
+        """Encoded journal bytes of ``obj`` under the same serialization ``_save`` uses."""
+        return len(json.dumps(obj, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode())
+
+    def _chunk_messages(self, messages, operation, payload_key, extra_payload=None):
+        """Split ``messages`` into groups whose journal entry fits the outbox bound.
+
+        A turn can carry more rows than one receipt holds (the owner caps a receipt at the same
+        4 MiB, and ``TRANSCRIPT_BATCH_MAX`` rows). Journaling them as one entry made the turn
+        un-replayable and killed the worker; the same rows delivered as several receipts land in
+        order and each one is independently replayable. A SINGLE row that alone exceeds the bound
+        cannot be chunked: it raises ``WorkerOutboxFull`` with its size, which is the throttle.
+        """
+        # The journal's own fixed part (scope, sequence, the operation's other payload keys)
+        # rides with every entry.
+        fixed = dict(extra_payload or {})
+        overhead = self._encode_size(dict(self.journal, pending=[
+            {'sequence': self.journal['next_sequence'], 'operation': operation,
+             'payload': {**fixed, payload_key: []}}]))
+        budget = self.max_bytes - overhead
+        groups, current, size = [], [], 0
+        for message in messages:
+            row_size = self._encode_size(message) + 1
+            if row_size > budget:
+                exc = WorkerOutboxFull(1, overhead + row_size, self.max_bytes)
+                self._record_failure(exc)  # retryable: nothing was written, nothing left this process
+                raise exc
+            if current and size + row_size > budget:
+                groups.append(current)
+                current, size = [], 0
+            current.append(message)
+            size += row_size
+        if current:
+            groups.append(current)
+        return groups
+
     def append_messages_batch(self, session_id, messages, compression_lock_holder=None,
                               turn_lease_holder=None, chunk_rows=None, turn_lease_ttl_seconds=300.0):
         self._session(session_id)
@@ -693,9 +799,13 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         if compression_lock_holder is not None or turn_lease_ttl_seconds != 300.0:
             return self._append_compression_messages(session_id, messages, compression_lock_holder,
                 turn_lease_holder, turn_lease_ttl_seconds)
-        result = self._apply('transcript.append', {'messages': messages, 'turn_lease_holder': turn_lease_holder})
-        apply_row_annotations(messages, result['annotations'])
-        return result['count']
+        count = 0
+        for group in self._chunk_messages(messages, 'transcript.append', 'messages',
+                                          {'turn_lease_holder': turn_lease_holder}):
+            result = self._apply('transcript.append', {'messages': group, 'turn_lease_holder': turn_lease_holder})
+            apply_row_annotations(group, result['annotations'])
+            count += result['count']
+        return count
 
     def try_acquire_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
         self._session(session_id)

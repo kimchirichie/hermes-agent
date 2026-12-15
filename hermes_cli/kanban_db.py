@@ -2008,12 +2008,15 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     releases it; a task with no such event at all (direct DB edit) auto-recovers.
     """
     row = conn.execute(
-        "SELECT kind FROM task_events "
+        "SELECT kind, payload FROM task_events "
         "WHERE task_id = ? AND kind IN ('blocked', 'unblocked') "
         "ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
     if row and row["kind"] == "blocked":
-        return True
+        # A ``breaker: True`` blocked event is the breaker's own park, recorded only so the blocked
+        # sweep can read WHY (``harness: outbox_full``) instead of "no reason recorded". It is
+        # counter-governed like any breaker trip, not a human block: leave it to ``recompute_ready``.
+        return not _json_dict(row["payload"]).get("breaker")
     trip = conn.execute(
         "SELECT payload FROM task_events "
         "WHERE task_id = ? AND kind = 'gave_up' AND id > COALESCE("

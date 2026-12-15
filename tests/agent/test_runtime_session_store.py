@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from agent.runtime_session_store import RuntimeSessionStore, WorkerPersistenceError
+from agent.runtime_session_store import RuntimeSessionStore, WorkerOutboxFull, WorkerPersistenceError
 
 
 def test_outbox_freezes_failed_payload_and_reopens_exclusively(tmp_path):
@@ -134,18 +134,78 @@ def test_outbox_capacity_refusal_does_not_clear_an_earlier_failure(tmp_path):
 
 
 def test_outbox_capacity_failure_does_not_advance_or_discard(tmp_path):
+    """An over-bound row is refused with its size, nothing is written, and the store is NOT poisoned.
+
+    A full outbox is a throttle: the refusal names the entries and bytes so the next one can be
+    sized, and a later smaller write proceeds (the old behaviour froze ``failure`` for good and the
+    next flush raised it, killing the worker).
+    """
     def unavailable(*args, **kwargs):
         raise TimeoutError('offline')
     store = RuntimeSessionStore(unavailable, {'session_id': 's'}, tmp_path / 'private', max_bytes=500)
     try:
         before = store.path.read_bytes()
-        with pytest.raises(WorkerPersistenceError, match='outbox_full'):
+        with pytest.raises(WorkerOutboxFull, match=r'outbox_full: 1 pending entry, \d+ bytes > 500 bound'):
             store.append_messages_batch('s', [{'role': 'user', 'content': 'x' * 1000}])
         assert store.path.read_bytes() == before
-        assert store.failure == 'outbox_full'
+        assert (store.failure or '').startswith('outbox_full')
+        assert store._failure_retryable is True  # re-derivable: nothing was written, nothing left
+        assert store.journal['pending'] == []
+        # The next, smaller write is accepted: the store did not latch the throttle.
+        store.rpc = lambda method, **params: {'count': len(params['payload']['messages']),
+                                              'annotations': [{} for _ in params['payload']['messages']]}
+        assert store.append_messages_batch('s', [{'role': 'user', 'content': 'ok'}]) == 1
+        assert json.loads(store.path.read_text())['pending'] == []
+        assert store.failure is None
     finally:
-        with pytest.raises(WorkerPersistenceError, match='outbox_full'):
-            store.close()
+        store.close()
+
+
+def test_outbox_throttles_instead_of_dying_and_chunks_a_large_turn(tmp_path):
+    """A turn whose rows exceed the bound is split into several receipts and lands whole.
+
+    The reproduction for t_ce8b4121: a single ``transcript.append`` carrying more rows than the
+    outbox holds used to raise ``outbox_full``, which killed the worker on the next flush. Chunking
+    makes the same turn replayable as N bounded receipts; the store returns the total count.
+    """
+    sent = []
+    def commit(method, **params):
+        sent.append(params)
+        rows = params['payload']['messages']
+        return {'count': len(rows), 'annotations': [{} for _ in rows]}
+    store = RuntimeSessionStore(commit, {'session_id': 's'}, tmp_path / 'private', max_bytes=2000)
+    try:
+        rows = [{'role': 'user', 'content': 'y' * 400} for _ in range(20)]
+        total = len(json.dumps({'messages': rows}))
+        assert total > 2000, 'the fixture must exceed the bound'
+        assert store.append_messages_batch('s', rows) == 20
+        assert len(sent) > 1, 'one receipt could not have carried this turn'
+        assert sum(len(p['payload']['messages']) for p in sent) == 20
+        assert [m for p in sent for m in p['payload']['messages']] == rows  # order preserved
+        assert all(len(json.dumps(p)) <= 2000 for p in sent)
+        assert json.loads(store.path.read_text())['pending'] == []
+        assert store.failure is None
+    finally:
+        store.close()
+
+
+def test_oversized_journal_is_quarantined_not_fatal(tmp_path):
+    """A journal over the bound left by a dead worker is preserved aside and reopened empty."""
+    scope = {'session_id': 's', 'execution_id': 'w', 'epoch': 1}
+    private = tmp_path / 'private'
+    private.mkdir(mode=0o700)
+    oversized = json.dumps({'scope': scope, 'next_sequence': 2,
+                            'pending': [{'sequence': 1, 'operation': 'transcript.append',
+                                         'payload': {'messages': [{'role': 'user', 'content': 'z' * 4000}]}}]})
+    (private / 'pending.json').write_text(oversized)
+    assert len(oversized) > 1000
+    store = RuntimeSessionStore(lambda *a, **k: {'count': 0, 'annotations': []}, scope, private, max_bytes=1000)
+    try:
+        assert json.loads(store.path.read_text())['pending'] == []
+        kept = [p for p in private.iterdir() if p.name.startswith('pending.oversized-')]
+        assert len(kept) == 1 and kept[0].read_text() == oversized
+    finally:
+        store.close()
 
 
 def test_worker_turn_wait_callbacks_remain_local(tmp_path):
