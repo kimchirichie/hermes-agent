@@ -156,3 +156,68 @@ def test_resolve_priority_tier_and_turn_lease(tmp_path, monkeypatch):
             assert st["workers"]["t_abc"]["priority"] == 3
     with sp._state_txn(write=False, path=state_file) as st:
         assert "t_abc" not in st["workers"]
+
+
+def test_pair_hold_yields_only_target_pair_and_respects_ttl(tmp_path):
+    state_file = tmp_path / "preemption-state.json"
+    sp.register_worker("t_ab1", board="ms", pair="ab", priority=9, path=state_file)
+    sp.register_worker("t_cd1", board="personal", pair="cd", priority=9, path=state_file)
+    sp.register_worker("t_cd2", board="ms", pair="cd", priority=-5, path=state_file)
+
+    sp.set_pair_hold("cd", reason="recipe v1.4 upgrade", ttl=600, prev_limits={"spark-box:deepseek-flash-cd": 4}, path=state_file)
+    assert sp.should_yield("t_cd1", path=state_file, use_router=False) is True
+    assert sp.should_yield("t_cd2", path=state_file, use_router=False) is True
+    assert sp.should_yield("t_ab1", path=state_file, use_router=False) is False
+
+    # Expired hold auto-prunes and stops yielding
+    with sp._state_txn(write=False, path=state_file) as st:
+        victims_future = sp.compute_yielding_tasks(st, now=time.time() + 700, pid_alive_fn=lambda _: True)
+        assert victims_future == set()
+
+    removed = sp.release_pair_hold("cd", path=state_file)
+    assert removed["cd"]["prev_limits"] == {"spark-box:deepseek-flash-cd": 4}
+    assert sp.should_yield("t_cd1", path=state_file, use_router=False) is False
+    assert sp.should_yield("t_cd2", path=state_file, use_router=False) is False
+
+
+def test_pair_hold_all_pauses_and_resumes_in_place(tmp_path, monkeypatch):
+    state_file = tmp_path / "preemption-state.json"
+    monkeypatch.setenv("HERMES_SPARK_PREEMPTION", "1")
+    monkeypatch.setattr("agent.kanban_restart_pause.pause_requested", lambda agent=None: False)
+
+    sp.register_worker("t_ab_hi", board="ms", pair="ab", priority=10, path=state_file)
+    sp.set_pair_hold("all", reason="rolling cluster ops", ttl=300, path=state_file)
+
+    agent = SimpleNamespace(model="spark-box:deepseek-flash-ab", _interrupt_requested=False)
+
+    def release_later():
+        time.sleep(0.15)
+        sp.release_pair_hold("all", path=state_file)
+
+    t = threading.Thread(target=release_later, daemon=True)
+    t.start()
+    outcome = sp.wait_if_yielding(agent, "t_ab_hi", poll_interval=0.03, path=state_file, use_router=False)
+    t.join(timeout=2.0)
+
+    assert outcome == "continue"
+    assert getattr(agent, "_spark_paused_seconds", 0.0) >= 0.1
+    assert sp.active_holds(path=state_file) == {}
+
+
+def test_pair_hold_shrinks_budget_for_tier0_on_surviving_pair():
+    now = 1000.0
+    state = {
+        "version": 1,
+        "holds": {"cd": {"pair": "cd", "reason": "upgrade", "created_at": now, "expires_at": now + 600}},
+        "demand": {"d1": {"tier": 0, "pid": 1, "created_at": now, "expires_at": now + 60}},
+        "workers": {
+            "t_cd1": {"pair": "cd", "priority": 10, "pid": 1, "started_at": 10.0, "updated_at": now},
+            "t_ab1": {"pair": "ab", "priority": 5, "pid": 1, "started_at": 10.0, "updated_at": now},
+            "t_ab2": {"pair": "ab", "priority": 5, "pid": 1, "started_at": 20.0, "updated_at": now},
+            "t_ab3": {"pair": "ab", "priority": 5, "pid": 1, "started_at": 30.0, "updated_at": now},
+            "t_ab4": {"pair": "ab", "priority": 1, "pid": 1, "started_at": 40.0, "updated_at": now},
+        },
+    }
+    # cd is held (t_cd1 yields), leaving 1 effective pair (4 slots) for 4 ab workers + 1 chat -> t_ab4 also yields!
+    victims = sp.compute_yielding_tasks(state, now=now, healthy_pairs=2, pair_capacity=4, pid_alive_fn=lambda _: True)
+    assert victims == {"t_cd1", "t_ab4"}
