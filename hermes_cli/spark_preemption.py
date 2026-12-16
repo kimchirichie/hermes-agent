@@ -32,11 +32,13 @@ logger = logging.getLogger(__name__)
 SPARK_MODEL_PREFIX = "spark-box:deepseek-flash"
 PAIR_CAPACITY = 4
 DEMAND_TTL_SECONDS = 300.0
+DEFAULT_HOLD_TTL_SECONDS = 3600.0
 WORKER_TTL_SECONDS = 14400.0
 LOCK_WAIT_SECONDS = 2.0
 ROUTER_POLL_TTL_SECONDS = 2.0
 HEARTBEAT_EVERY_SECONDS = 15.0
 DEFAULT_INFLIGHT_URL = "http://100.94.85.47:6710/spark/inflight"
+VALID_HOLD_TARGETS = ("ab", "cd", "all")
 
 _ROUTER_CACHE: dict[str, Any] = {"ts": 0.0, "healthy_pairs": 2, "external_demand": 0}
 
@@ -93,7 +95,7 @@ def _pid_alive(pid: Any) -> bool:
 
 
 def _empty_state() -> dict[str, Any]:
-    return {"version": 1, "demand": {}, "workers": {}, "updated_at": 0.0}
+    return {"version": 1, "demand": {}, "workers": {}, "holds": {}, "updated_at": 0.0}
 
 
 def _prune_state(state: dict[str, Any], now: float, *, pid_alive_fn: Callable[[Any], bool] = _pid_alive) -> dict[str, Any]:
@@ -127,7 +129,25 @@ def _prune_state(state: dict[str, Any], now: float, *, pid_alive_fn: Callable[[A
             continue
         live_workers[tid] = rec
 
-    return {"version": 1, "demand": live_demand, "workers": live_workers, "updated_at": now}
+    holds = state.get("holds")
+    if not isinstance(holds, dict):
+        holds = {}
+    live_holds = {}
+    for target, rec in holds.items():
+        if target not in VALID_HOLD_TARGETS or not isinstance(rec, dict):
+            continue
+        exp = float(rec.get("expires_at") or 0.0)
+        if exp <= now:
+            continue
+        live_holds[target] = rec
+
+    return {
+        "version": 1,
+        "demand": live_demand,
+        "workers": live_workers,
+        "holds": live_holds,
+        "updated_at": now,
+    }
 
 
 @contextlib.contextmanager
@@ -211,6 +231,37 @@ def _poll_router_signal(*, now: Optional[float] = None) -> tuple[int, int]:
     return healthy, ext_wait
 
 
+def _normalize_hold_target(pair: str) -> str:
+    target = str(pair or "").strip().lower()
+    if target not in VALID_HOLD_TARGETS:
+        raise ValueError(f"invalid hold target {pair!r}; expected one of {VALID_HOLD_TARGETS}")
+    return target
+
+
+def hold_reason_for_task(
+    state: Mapping[str, Any],
+    task_id: str,
+    *,
+    now: Optional[float] = None,
+    pid_alive_fn: Callable[[Any], bool] = _pid_alive,
+) -> Optional[str]:
+    """Return the active maintenance hold reason if ``task_id``'s Spark pair is held, else None."""
+    ts = time.time() if now is None else now
+    pruned = _prune_state(dict(state), ts, pid_alive_fn=pid_alive_fn)
+    holds: dict[str, dict[str, Any]] = pruned["holds"]
+    if not holds:
+        return None
+    worker = pruned["workers"].get(task_id)
+    if not isinstance(worker, dict):
+        return None
+    pair = str(worker.get("pair") or "").strip().lower()
+    if pair and pair in holds:
+        return str(holds[pair].get("reason") or f"pair {pair} held")
+    if "all" in holds:
+        return str(holds["all"].get("reason") or "all Spark pairs held")
+    return None
+
+
 def compute_yielding_tasks(
     state: Mapping[str, Any],
     *,
@@ -220,36 +271,59 @@ def compute_yielding_tasks(
     pair_capacity: int = PAIR_CAPACITY,
     pid_alive_fn: Callable[[Any], bool] = _pid_alive,
 ) -> set[str]:
-    """Pure victim-selection rule for ephemeral Tier 0/1 preemption over Tier 2 Kanban workers.
+    """Pure victim-selection rule for maintenance holds and ephemeral Tier 0/1 preemption.
 
-    Only yields when ``tier01_demand > 0`` AND ``len(workers) + tier01_demand > slot_budget``.
-    Lowest-priority workers yield first (tie-break: newest started, then task_id).
+    1. Any worker whose pair is actively held (or ``"all"`` is held) yields immediately at its
+       next clean iteration boundary, releasing its Spark slot without cancelling in-flight work.
+    2. Remaining non-held workers yield only when ``tier01_demand > 0`` AND
+       ``len(active_workers) + tier01_demand > slot_budget`` (lowest-priority first, tie-break
+       newest started, then task_id).
     """
     ts = time.time() if now is None else now
     pruned = _prune_state(dict(state), ts, pid_alive_fn=pid_alive_fn)
     workers: dict[str, dict[str, Any]] = pruned["workers"]
+    holds: dict[str, dict[str, Any]] = pruned["holds"]
+    if not workers:
+        return set()
+
+    held_victims: set[str] = set()
+    active_workers: dict[str, dict[str, Any]] = {}
+    for tid, rec in workers.items():
+        pair = str(rec.get("pair") or "").strip().lower()
+        if "all" in holds or (pair and pair in holds):
+            held_victims.add(tid)
+        else:
+            active_workers[tid] = rec
+
     local_demand = sum(
         1 for rec in pruned["demand"].values()
         if int(rec.get("tier", 2)) < 2
     )
     tier01_demand = max(local_demand, int(external_demand or 0))
-    if tier01_demand <= 0 or not workers:
-        return set()
+    if tier01_demand <= 0 or not active_workers:
+        return held_victims
 
-    slot_budget = max(1, int(healthy_pairs)) * max(1, int(pair_capacity))
-    needed = len(workers) + tier01_demand - slot_budget
+    effective_pairs = int(healthy_pairs)
+    if "all" in holds:
+        effective_pairs = 0
+    else:
+        held_pair_count = sum(1 for p in ("ab", "cd") if p in holds)
+        effective_pairs = max(1, effective_pairs - held_pair_count)
+
+    slot_budget = max(1, effective_pairs) * max(1, int(pair_capacity))
+    needed = len(active_workers) + tier01_demand - slot_budget
     if needed <= 0:
-        return set()
+        return held_victims
 
     ranked = sorted(
-        workers.items(),
+        active_workers.items(),
         key=lambda item: (
             int(item[1].get("priority", 0)),
             -float(item[1].get("started_at", 0.0)),
             str(item[0]),
         ),
     )
-    return {tid for tid, _rec in ranked[:needed]}
+    return held_victims | {tid for tid, _rec in ranked[:needed]}
 
 
 def _resolve_task_priority(task_id: str) -> int:
@@ -298,6 +372,70 @@ def release_demand(lease_id: str, *, path: Optional[Path] = None) -> None:
             state["demand"].pop(lease_id, None)
 
 
+def set_pair_hold(
+    pair: str,
+    *,
+    reason: str = "spark maintenance",
+    ttl: float = DEFAULT_HOLD_TTL_SECONDS,
+    prev_limits: Optional[Mapping[str, int]] = None,
+    path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Place an ephemeral tool-boundary maintenance hold on Spark pair ``ab``, ``cd``, or ``all``."""
+    target = _normalize_hold_target(pair)
+    now = time.time()
+    rec: dict[str, Any] = {
+        "pair": target,
+        "reason": str(reason or "spark maintenance")[:200],
+        "created_at": now,
+        "expires_at": now + max(10.0, float(ttl)),
+    }
+    if prev_limits:
+        rec["prev_limits"] = {str(k): int(v) for k, v in prev_limits.items()}
+    with _state_txn(write=True, path=path) as state:
+        if state is not None:
+            prev = state["holds"].get(target)
+            if isinstance(prev, dict) and "prev_limits" in prev and "prev_limits" not in rec:
+                rec["prev_limits"] = prev["prev_limits"]
+            state["holds"][target] = rec
+    return rec
+
+
+def release_pair_hold(pair: str, *, path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    """Release maintenance hold(s) for ``ab``, ``cd``, or ``all``. Returns removed hold records."""
+    target = _normalize_hold_target(pair)
+    removed: dict[str, dict[str, Any]] = {}
+    with _state_txn(write=True, path=path) as state:
+        if state is not None:
+            if target == "all":
+                for k in list(state["holds"].keys()):
+                    val = state["holds"].pop(k, None)
+                    if isinstance(val, dict):
+                        removed[k] = val
+            else:
+                val = state["holds"].pop(target, None)
+                if isinstance(val, dict):
+                    removed[target] = val
+    return removed
+
+
+def active_holds(*, path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    with _state_txn(write=False, path=path) as state:
+        if state is None:
+            return {}
+        return dict(state.get("holds") or {})
+
+
+def hold_status(*, path: Optional[Path] = None) -> dict[str, Any]:
+    with _state_txn(write=False, path=path) as state:
+        if state is None:
+            return {"holds": {}, "workers": {}, "demand": {}}
+        return {
+            "holds": dict(state.get("holds") or {}),
+            "workers": dict(state.get("workers") or {}),
+            "demand": dict(state.get("demand") or {}),
+        }
+
+
 def register_worker(task_id: str, *, board: str, pair: Optional[str], priority: int, path: Optional[Path] = None) -> None:
     now = time.time()
     with _state_txn(write=True, path=path) as state:
@@ -332,6 +470,11 @@ def unregister_worker(task_id: str, *, path: Optional[Path] = None) -> None:
 def should_yield(task_id: str, *, path: Optional[Path] = None, use_router: bool = True) -> bool:
     if not task_id or not preemption_enabled():
         return False
+    with _state_txn(write=False, path=path) as state:
+        if state is None:
+            return False
+        if hold_reason_for_task(state, task_id) is not None:
+            return True
     healthy_pairs, ext_demand = _poll_router_signal() if use_router else (2, 0)
     with _state_txn(write=False, path=path) as state:
         if state is None:
@@ -377,8 +520,15 @@ def wait_if_yielding(
 
     started = time.monotonic()
     last_hb = started
+    hold_reason = None
+    with _state_txn(write=False, path=path) as st:
+        if st is not None:
+            hold_reason = hold_reason_for_task(st, task_id)
     set_worker_yielding(task_id, True, path=path)
-    logger.info("spark_preemption: kanban worker %s yielding at iteration boundary", task_id)
+    if hold_reason:
+        logger.info("spark_preemption: kanban worker %s held for Spark maintenance (%s)", task_id, hold_reason)
+    else:
+        logger.info("spark_preemption: kanban worker %s yielding at iteration boundary", task_id)
     try:
         while should_yield(task_id, path=path, use_router=use_router):
             if getattr(agent, "_interrupt_requested", False):
@@ -388,7 +538,8 @@ def wait_if_yielding(
             now_m = time.monotonic()
             if now_m - last_hb >= HEARTBEAT_EVERY_SECONDS:
                 if hasattr(agent, "_touch_activity"):
-                    agent._touch_activity("yielding to higher-priority Spark session")
+                    msg = f"held for Spark maintenance ({hold_reason})" if hold_reason else "yielding to higher-priority Spark session"
+                    agent._touch_activity(msg)
                 _touch_kanban_heartbeat(task_id)
                 set_worker_yielding(task_id, True, path=path)
                 last_hb = now_m
