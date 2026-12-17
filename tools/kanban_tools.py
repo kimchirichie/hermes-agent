@@ -81,10 +81,19 @@ def _is_dispatcher_owned_worker() -> bool:
     return _delegation_ctx("is_dispatcher_owned_worker_context", True)
 
 
+def _is_own_board_orchestrator() -> bool:
+    """True when the active profile is an explicit board-owning orchestrator."""
+    try:
+        from hermes_cli.kanban_db import own_board_orchestrator_slug
+        return own_board_orchestrator_slug() is not None
+    except Exception:
+        return False
+
+
 def _visible(*, to_env_worker: bool) -> bool:
-    """check_fn core: never for delegate children; dispatcher-spawned env workers
-    (HERMES_KANBAN_TASK) per flag; else the profile toolset decides."""
-    if _is_delegated_child_context():
+    """check_fn core: never for delegate children/descendants; dispatcher-spawned
+    env workers (HERMES_KANBAN_TASK) per flag; else the profile toolset decides."""
+    if _delegation_ctx("is_delegated_child_process_context", False):
         return False
     if os.environ.get("HERMES_KANBAN_TASK") and _is_dispatcher_owned_worker():
         return to_env_worker
@@ -99,8 +108,9 @@ def _check_kanban_mode() -> bool:
 
 @no_cache_check_fn
 def _check_kanban_orchestrator_mode() -> bool:
-    """Board-routing tools (kanban_list, kanban_unblock): hidden from task workers."""
-    return _visible(to_env_worker=False)
+    """Board-routing tools (kanban_list, kanban_unblock): hidden from task workers
+    except board-owning orchestrators (``own_board_orchestrator_slug()``)."""
+    return _visible(to_env_worker=_is_own_board_orchestrator())
 
 
 # --- Shared helpers: validation failures raise _Reject; _kanban_handler renders it ---
@@ -316,14 +326,49 @@ def _worker_guard(tool_name: str, args: dict) -> str:
     return tid
 
 
-def _require_orchestrator_tool(tool_name: str) -> None:
+def _is_own_board_orchestrator_target(board: Optional[str]) -> tuple[bool, Optional[str]]:
+    """Return ``(allowed, own_board_slug)`` for a dispatcher-spawned board-owner GM.
+
+    True iff the active profile is an explicit board-owning orchestrator
+    (``own_board_orchestrator_slug()``) AND this call resolves to that exact
+    board (either via ``board=<own>`` or implicitly when the pinned DB is
+    already that board's DB). Any explicit foreign board returns ``(False, own)``.
+    """
+    from hermes_cli import kanban_db as kb
+
+    own = kb.own_board_orchestrator_slug()
+    if not own:
+        return False, None
+    explicit = kb._explicit_board_slug(board)
+    if explicit is not None and explicit != own:
+        return False, own
+    own_db = (kb.board_dir(own) / "kanban.db").resolve()
+    resolved_db = kb.kanban_db_path(board=board).resolve()
+    return resolved_db == own_db, own
+
+
+def _require_orchestrator_tool(tool_name: str, *, board: Optional[str] = None) -> bool:
     """The check_fn already hides orchestrator tools from workers; this catches
-    a stale registration or test harness routing a worker here anyway."""
-    if os.environ.get("HERMES_KANBAN_TASK"):
-        raise _Reject(
-            f"{tool_name} is orchestrator-only; dispatcher-spawned workers must use "
-            "kanban_complete, kanban_request_review, kanban_request_changes, kanban_block, "
-            "kanban_heartbeat, or kanban_comment for their assigned task.")
+    a stale registration or test harness routing a worker here anyway.
+
+    Returns ``True`` when authorized via board-owner own-board orchestrator
+    access during a dispatched worker run, ``False`` for normal non-worker
+    orchestrator callers.
+    """
+    if not os.environ.get("HERMES_KANBAN_TASK"):
+        return False
+    if _is_dispatcher_owned_worker():
+        allowed, own = _is_own_board_orchestrator_target(board)
+        if allowed:
+            return True
+        if own:
+            raise _Reject(
+                f"{tool_name} refused: during a dispatched Kanban run this profile may "
+                f"only orchestrate its own board {own!r} (pass board={own!r}).")
+    raise _Reject(
+        f"{tool_name} is orchestrator-only; dispatcher-spawned workers must use "
+        "kanban_complete, kanban_request_review, kanban_request_changes, kanban_block, "
+        "kanban_heartbeat, or kanban_comment for their assigned task.")
 
 
 @contextmanager
@@ -776,7 +821,7 @@ def _handle_show(args: dict, **kw) -> str:
 @_kanban_handler("kanban_list")
 def _handle_list(args: dict, **kw) -> str:
     """Task summaries with the same core filters as the CLI."""
-    _require_orchestrator_tool("kanban_list")
+    _require_orchestrator_tool("kanban_list", board=args.get("board"))
     include_archived = _parse_bool_arg(args, "include_archived")
     limit = args.get("limit")
     try:
@@ -1341,10 +1386,19 @@ def _handle_claim_check(args: dict, **kw) -> str:
     """Step 0: does another card, or an open PR, already hold this task's subject?"""
     from hermes_cli.kanban_claims import claim_check as _claim_check
 
-    tid = _default_task_id(args.get("task_id"))
+    raw_tid = args.get("task_id")
+    board_arg = args.get("board")
+    tid = _default_task_id(raw_tid)
     files = _coerce_str_list(args.get("files") or [], "files", "file paths")
     check_github = _parse_bool_arg(args, "check_github") if "check_github" in args else True
-    with _board(args.get("board")) as (kb, conn):
+    with _board(board_arg) as (kb, conn):
+        if (raw_tid is None or not str(raw_tid).strip()) and board_arg and tid:
+            # An implicit HERMES_KANBAN_TASK belongs to the worker's pinned board;
+            # when a board-owner GM targets its own board from another board (e.g.
+            # standup -> ms) without naming a task_id, do not fail looking up the
+            # foreign-board worker task id on the target board.
+            if kb.get_task(conn, tid) is None:
+                tid = None
         if tid:
             _existing_task(kb, conn, tid)
         payload = _claim_check(
@@ -1461,12 +1515,17 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
 def _handle_unblock(args: dict, **kw) -> str:
     """Transition a blocked task to ready, or todo while parents remain open."""
     _reject_delegated_child_mutation("kanban_unblock")
-    _require_orchestrator_tool("kanban_unblock")
+    board_arg = args.get("board")
+    own_board_orch = _require_orchestrator_tool("kanban_unblock", board=board_arg)
     tid = args.get("task_id")
     _check(tid, "task_id is required")
     tid = str(tid)
-    _enforce_worker_task_ownership(tid)
-    with _board(args.get("board")) as (kb, conn):
+    if own_board_orch:
+        env_tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+        _check(tid != env_tid, f"cannot unblock own active task {tid}")
+    else:
+        _enforce_worker_task_ownership(tid)
+    with _board(board_arg) as (kb, conn):
         _check(kb.unblock_task(conn, tid), f"could not unblock {tid} (not blocked or unknown)")
         return _ok(task_id=tid, **_fields(kb.get_task(conn, tid), ("status",)))
 
