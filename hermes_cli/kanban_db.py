@@ -526,7 +526,62 @@ def _explicit_board_slug(board: Optional[str]) -> Optional[str]:
     return None
 
 
-def _explicit_board_intent_pinned() -> bool:
+# Board slugs / profiles that own_board_orchestrator_slug() must never grant access to.
+_DISALLOWED_OWN_ORCHESTRATOR_BOARDS = frozenset({DEFAULT_BOARD, "didi"})
+_DISALLOWED_OWN_ORCHESTRATOR_PROFILES = frozenset({"default", "custom", "didi"})
+
+
+def own_board_orchestrator_slug() -> Optional[str]:
+    """Return the active profile's declared ``kanban.default_board`` slug iff
+    this execution is an explicit board-owning orchestrator (e.g. a shop GM),
+    never a delegated child or spawned descendant.
+
+    All conditions must hold (fails closed to ``None`` on any mismatch or error):
+    1. Not a delegated child or spawned descendant (``is_delegated_child_process_context()``).
+    2. Active profile name (resolved via ``current_profile_name()``) is a named
+       profile (not ``default``, ``custom``, or ``didi``).
+    3. Active profile's config declares ``kanban.orchestrator_profile`` matching
+       the active profile's own name (case-insensitive, stripped).
+    4. Active profile's config declares a non-empty, valid ``kanban.default_board``
+       slug that is neither ``"default"`` nor ``"didi"``.
+    """
+    try:
+        from agent.delegation_context import is_delegated_child_process_context
+
+        if is_delegated_child_process_context():
+            return None
+
+        from hermes_cli.profiles import current_profile_name
+
+        active_profile = (current_profile_name() or "").strip().lower()
+        if not active_profile or active_profile in _DISALLOWED_OWN_ORCHESTRATOR_PROFILES:
+            return None
+
+        from hermes_cli.config_store import ConfigLayer, ConfigStore
+
+        cfg = ConfigStore.active().read(ConfigLayer.MERGED, readonly=True, backup=False)
+        if not isinstance(cfg, dict):
+            return None
+        kanban_cfg = cfg.get("kanban")
+        if not isinstance(kanban_cfg, dict):
+            return None
+
+        orch = kanban_cfg.get("orchestrator_profile")
+        if not isinstance(orch, str) or orch.strip().lower() != active_profile:
+            return None
+
+        raw_board = kanban_cfg.get("default_board")
+        if not isinstance(raw_board, str) or not raw_board.strip():
+            return None
+        slug = _normalize_board_slug(raw_board)
+        if not slug or slug in _DISALLOWED_OWN_ORCHESTRATOR_BOARDS:
+            return None
+        return slug
+    except Exception:
+        return None
+
+
+def _explicit_board_intent_pinned(slug: Optional[str] = None) -> bool:
     """Whether an explicit ``board=`` (or scoped ``--board``) must still resolve
     through the ``HERMES_KANBAN_DB``-style env pins instead of its own board dir.
 
@@ -537,11 +592,24 @@ def _explicit_board_intent_pinned() -> bool:
     physically cannot see other boards" isolation (5ec6baa), and
     ``agent.delegation_context.kanban_path_is_fenced`` checks the pinned path /
     fenced root — an explicit board that resolved elsewhere would also escape
-    that fence."""
+    that fence.
+
+    Narrow exception: when NOT inside :func:`pin_first_board_resolution` and NOT
+    a delegated child/descendant, a board-owning orchestrator profile
+    (:func:`own_board_orchestrator_slug`) may explicitly target its own declared
+    ``default_board`` even during a dispatched Kanban run on another board (e.g.
+    ``standup``). Every other board slug stays pinned.
+    """
     if _PIN_FIRST_BOARD_RESOLUTION.get():
         return True
     from agent.delegation_context import explicit_board_intent_is_pinned
-    return explicit_board_intent_is_pinned()
+    if not explicit_board_intent_is_pinned():
+        return False
+    if slug is not None:
+        own = own_board_orchestrator_slug()
+        if own is not None and slug == own:
+            return False
+    return True
 
 
 def _board_path(
@@ -558,7 +626,7 @@ def _board_path(
     board, else ``board_dir(slug)/leaf``."""
     pin = os.environ.get(env_var, "").strip() if env_var else ""
     slug = _explicit_board_slug(board)
-    if pin and (slug is None or _explicit_board_intent_pinned()):
+    if pin and (slug is None or _explicit_board_intent_pinned(slug)):
         return Path(pin).expanduser()
     if slug is None:
         slug = get_current_board()
@@ -1341,6 +1409,9 @@ def create_task(
 
 
 def _board_meta_for(board: Optional[str]) -> dict:
+    slug = _explicit_board_slug(board)
+    if slug is not None and _explicit_board_intent_pinned(slug) and os.environ.get("HERMES_KANBAN_DB", "").strip():
+        return read_board_metadata(get_current_board())
     return read_board_metadata(board if board else get_current_board())
 
 
