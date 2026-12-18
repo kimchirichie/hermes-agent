@@ -237,3 +237,75 @@ def test_merged_pr_with_unreadable_policy_records_the_note(monkeypatch):
         assert receipt["protection"]["state"] == "unreadable"
         assert "Protection state could not be read" in receipt["detail"]
         assert receipt["approvals"][0]["at_head"] is True
+
+
+def test_ci_check_runs_403_falls_back_to_minted_ci_app_token(monkeypatch):
+    """When the assignee's static PAT 403s on check-runs, _api_ci mints a purpose=ci App
+    token, verifies CI, stamps checks_login on the receipt, and completes the card."""
+    kb, kbc, acc, _store = _install(monkeypatch, {
+        "merged": False,
+        "review_decision": "APPROVED",
+        "protection_denied": True,
+        "rules_error": None,
+        "check_runs": [("php artisan test", "success", HEAD), ("branch-has-ticket", "success", HEAD)],
+    })
+    orig_api = acc._api
+
+    def api_with_403_on_checks(endpoint, *, query=None, paginate=False, profile_home=None):
+        if "/check-runs" in endpoint or "/statuses" in endpoint:
+            raise acc._GateAuthError(f"HTTP 403 on {endpoint.split('?')[0]}")
+        return orig_api(endpoint, query=query, paginate=paginate, profile_home=profile_home)
+
+    seen_tokens = []
+
+    def fake_api_with_token(endpoint, token, *, paginate=False, profile_home=None):
+        seen_tokens.append((endpoint, token))
+        return orig_api(endpoint, paginate=paginate, profile_home=profile_home)
+
+    monkeypatch.setattr(acc, "_api", api_with_403_on_checks)
+    monkeypatch.setattr(acc, "_mint_ci_token", lambda repo: ("ghs_fake_ci_tok", "github-app-reviewer:ci"))
+    monkeypatch.setattr(acc, "_api_with_token", fake_api_with_token)
+
+    kb.init_db()
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="pat-403-ci-fallback", completion_contract="acme/repo")
+        assert kb.complete_task(
+            conn, tid, result="published",
+            metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
+        receipt = _receipt(conn, tid)
+        assert receipt["ok"] is True
+        assert receipt["classification"] == "success"
+        assert receipt["checks_login"] == "github-app-reviewer:ci"
+        assert len(seen_tokens) == 1
+        assert "/check-runs" in seen_tokens[0][0]
+
+
+def test_ci_check_runs_403_without_app_mint_still_blocks_as_infra(monkeypatch):
+    """If no CI App mint is available when the static PAT 403s, keep failing closed as infra."""
+    kb, kbc, acc, _store = _install(monkeypatch, {
+        "merged": False,
+        "review_decision": "APPROVED",
+        "protection_denied": True,
+        "rules_error": None,
+        "check_runs": [("php", "success", HEAD)],
+    })
+    orig_api = acc._api
+
+    def api_with_403_on_checks(endpoint, *, query=None, paginate=False, profile_home=None):
+        if "/check-runs" in endpoint:
+            raise acc._GateAuthError(f"HTTP 403 on {endpoint.split('?')[0]}")
+        return orig_api(endpoint, query=query, paginate=paginate, profile_home=profile_home)
+
+    monkeypatch.setattr(acc, "_api", api_with_403_on_checks)
+    monkeypatch.setattr(acc, "_mint_ci_token", lambda repo: None)
+
+    kb.init_db()
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="pat-403-no-mint", completion_contract="acme/repo")
+        assert not kb.complete_task(
+            conn, tid, result="published",
+            metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
+        receipt = _receipt(conn, tid)
+        assert receipt["ok"] is False
+        assert receipt["classification"] == "infra"
+        assert "checks_login" not in receipt
