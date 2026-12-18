@@ -14,11 +14,20 @@ import json
 import os
 import re
 import subprocess
+import sys
+import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
+_CI_TOKEN_CACHE: dict[str, tuple[str, float, str]] = {}
+_CREDBROKER_CANDIDATES = (
+    "/Volumes/Projects/ricks-policies/ricks-shared-skills/devops/credential-brokering/scripts",
+    os.path.expanduser("~/.hermes-shared-skills/devops/credential-brokering/scripts"),
+    os.path.expanduser("~/.gemini/config/skills/credential-brokering/scripts"),
+)
 
 
 def validate_contract(value: str | None) -> str:
@@ -54,6 +63,130 @@ def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
     if isinstance(value, dict) and value.get("errors"):
         raise ValueError("GitHub returned incomplete GraphQL evidence")
     return value
+
+
+def _credbroker_scripts_dir() -> Path | None:
+    override = os.environ.get("HERMES_CREDBROKER_SCRIPTS", "").strip()
+    candidates = ([override] if override else []) + list(_CREDBROKER_CANDIDATES)
+    for raw in candidates:
+        p = Path(raw)
+        if (p / "credbroker.py").is_file() and (p / "github_app.py").is_file():
+            return p
+    return None
+
+
+def _mint_ci_token(repo: str) -> tuple[str, str] | None:
+    """Mint a short-lived, single-repo ``purpose=ci`` GitHub App token via credbroker.
+
+    Worker and reviewer fine-grained PATs intentionally omit Checks/Commit statuses read
+    (see skill ``github-identities``). When a CI read (``check-runs`` or ``statuses``)
+    answers HTTP 403 on the assignee's static PAT, minting ``purpose=ci`` from
+    ``sinbros-reviewer`` (read-only on contents, read on actions/checks/statuses) —
+    falling back to ``sinbros-author`` — lets the acceptance gate verify CI without
+    widening any static PAT or falling back to the host user's ambient ``gh`` login.
+    Returns ``(token, login_label)`` or ``None`` if unavailable/unsupported for ``repo``.
+    Never prints, logs, or writes the token to disk.
+    """
+    now = time.time()
+    cached = _CI_TOKEN_CACHE.get(repo)
+    if cached and cached[1] - 300.0 > now:
+        return cached[0], cached[2]
+
+    scripts_dir = _credbroker_scripts_dir()
+    if scripts_dir is None:
+        return None
+    credbroker = str(scripts_dir / "credbroker.py")
+    py = sys.executable or "python3"
+    # Run under credbroker so the App private key path + App ID stay out of this process's env.
+    # Emit JSON to stdout only (captured in memory, never logged).
+    mint_code = (
+        "import json, sys; "
+        f"sys.path.insert(0, {str(scripts_dir)!r}); "
+        "import github_app; "
+        "tok, exp, _perms = github_app.mint(sys.argv[1], sys.argv[2], 'ci'); "
+        "assert isinstance(tok, str) and tok, 'empty token'; "
+        "print(json.dumps({'token': tok, 'expires_at': exp}))"
+    )
+    for role, service in (("reviewer", "github-app-reviewer"), ("author", "github-app-author")):
+        try:
+            proc = subprocess.run(
+                [py, credbroker, "env", service, "--", py, "-c", mint_code, role, repo],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                check=True,
+            )
+            data = json.loads(proc.stdout.strip().splitlines()[-1])
+            tok = data.get("token")
+            if not isinstance(tok, str) or not tok:
+                continue
+            exp_raw = data.get("expires_at")
+            exp_ts = now + 3000.0
+            if isinstance(exp_raw, str) and exp_raw:
+                try:
+                    exp_ts = datetime.fromisoformat(exp_raw).timestamp()
+                except ValueError:
+                    pass
+            label = f"github-app-{role}:ci"
+            _CI_TOKEN_CACHE[repo] = (tok, exp_ts, label)
+            return tok, label
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError):
+            continue
+    return None
+
+
+def _api_with_token(endpoint: str, token: str, *, paginate: bool = False,
+                    profile_home: str | None = None):
+    """Run ``gh api`` using an explicit in-memory bearer token (never ambient login)."""
+    command = ["gh", "api", endpoint, "--hostname", "github.com"]
+    if paginate:
+        command += ["--paginate", "--slurp"]
+    env = dict(_gh_env(profile_home) or os.environ)
+    for key in _GH_LOGIN_KEYS:
+        env.pop(key, None)
+    env["GH_TOKEN"] = token
+    env["GITHUB_TOKEN"] = token
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=30,
+                                check=True, env=env)
+    except subprocess.CalledProcessError as exc:
+        denied = re.search(r"HTTP (40[134])", exc.stderr or "")
+        if denied:
+            raise _GateAuthError(f"HTTP {denied[1]} on {endpoint.split('?')[0]}") from None
+        if exc.returncode == 4:
+            raise _GateAuthError(f"gh has no login for {endpoint.split('?')[0]}") from None
+        raise
+    value = json.loads(result.stdout)
+    if isinstance(value, dict) and value.get("errors"):
+        raise ValueError("GitHub returned incomplete GraphQL evidence")
+    return value
+
+
+def _api_ci(endpoint: str, repo: str, *, paginate: bool = False,
+            profile_home: str | None = None, receipt: dict | None = None):
+    """Read a CI endpoint (``check-runs`` / ``statuses``), falling back to a repo-scoped
+    ``purpose=ci`` GitHub App token if the assignee's static PAT gets HTTP 403."""
+    try:
+        return _api(endpoint, paginate=paginate, profile_home=profile_home)
+    except _GateAuthError as exc:
+        if "HTTP 403" not in str(exc):
+            raise
+        minted = _mint_ci_token(repo)
+        if not minted:
+            raise
+        token, label = minted
+        try:
+            data = _api_with_token(endpoint, token, paginate=paginate, profile_home=profile_home)
+        except _GateAuthError:
+            _CI_TOKEN_CACHE.pop(repo, None)
+            raise
+        if receipt is not None:
+            receipt["checks_login"] = label
+        return data
 
 
 def _graphql(query: str, profile_home: str | None, *, tolerate_field_denial: bool = False):
@@ -287,13 +420,14 @@ def collect_acceptance(contract: str, published_pr: str | None,
         if not required:
             receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
             return _settle(receipt)
-        pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
-                     paginate=True, profile_home=profile_home)
+        pages = _api_ci(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
+                        repo, paginate=True, profile_home=profile_home, receipt=receipt)
         runs = [run for page in pages for run in page["check_runs"]]
         if len({r["id"] for r in runs}) != pages[0]["total_count"]:
             raise ValueError("Incomplete check-run pagination")
-        statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
-                                                       paginate=True, profile_home=profile_home) for s in page]
+        statuses = [{**s, "sha": sha} for page in _api_ci(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
+                                                          repo, paginate=True, profile_home=profile_home,
+                                                          receipt=receipt) for s in page]
         outcomes = []
         for context, app_id in sorted(required, key=str):
             matching = [r for r in runs if r["name"] == context and
@@ -480,8 +614,8 @@ def _unreadable_policy_acceptance(receipt: dict, repo: str, number: int, sha: st
         return receipt
     # APPROVED: demand green check-runs at the exact head, the strongest readable evidence.
     try:
-        pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
-                     paginate=True, profile_home=profile_home)
+        pages = _api_ci(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
+                        repo, paginate=True, profile_home=profile_home, receipt=receipt)
         runs = [run for page in pages for run in page["check_runs"]]
         if len({r["id"] for r in runs}) != pages[0]["total_count"]:
             raise ValueError("Incomplete check-run pagination")
