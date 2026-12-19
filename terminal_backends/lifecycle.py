@@ -42,7 +42,7 @@ def _create_configured_env(
             overrides = resolve_task_overrides(task_id)
         merged = {**config, **{k: v for k, v in overrides.items() if k.startswith("ssh_")}} if overrides else config
         ssh_cfg = _ssh_config_from_config(merged)
-    return _create_environment(
+    env = _create_environment(
         env_type=env_type, image=image, cwd=cwd, timeout=timeout,
         ssh_config=ssh_cfg,
         container_config=(
@@ -51,6 +51,13 @@ def _create_configured_env(
         local_config=_local_config_from_config(config) if env_type == "local" else None,
         task_id=task_id, host_cwd=host_cwd,
     )
+    lifetime = config.get("lifetime_seconds")
+    if isinstance(lifetime, (int, float)) and not isinstance(lifetime, bool) and lifetime > 0:
+        try:
+            env._hermes_lifetime_seconds = int(lifetime)
+        except AttributeError:
+            pass
+    return env
 
 
 def _cleanup_env(env: Any, *, force_remove: Optional[bool] = None) -> None:
@@ -163,6 +170,16 @@ def _call_in_flight(*keys: Optional[str]):
                     _last_activity[k] = now
 
 
+def _env_lifetime_seconds(env: Any, default_lifetime: int) -> int:
+    """Idle-reaper threshold for *env*: its owning profile's configured ``lifetime_seconds``
+    captured at creation (the daemon reaper thread runs without a profile ``contextvars`` scope),
+    falling back to *default_lifetime*."""
+    own = getattr(env, "_hermes_lifetime_seconds", None)
+    if isinstance(own, (int, float)) and not isinstance(own, bool) and own > 0:
+        return int(own)
+    return default_lifetime
+
+
 def _cleanup_inactive_envs(lifetime_seconds: int = 300):
     """Clean up environments that have been inactive for longer than lifetime_seconds."""
     from tools.terminal_tool import (
@@ -189,8 +206,11 @@ def _cleanup_inactive_envs(lifetime_seconds: int = 300):
     # stop them outside it (see _unregister_env for why).
     with _env_lock:
         # A key with a foreground call in flight is busy, however old its stamp.
-        stale = [t for t, last in list(_last_activity.items())
-                 if current_time - last > lifetime_seconds and t not in _calls_in_flight]
+        stale = [
+            t for t, last in list(_last_activity.items())
+            if current_time - last > _env_lifetime_seconds(_active_environments.get(t), lifetime_seconds)
+            and t not in _calls_in_flight
+        ]
         envs_to_stop = [(t, _active_environments.pop(t, None)) for t in stale]
         for t in stale:
             _last_activity.pop(t, None)

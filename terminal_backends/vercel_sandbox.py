@@ -39,6 +39,11 @@ if TYPE_CHECKING:
     from vercel.sandbox import Sandbox, SandboxStatus, WriteFile
 
 DEFAULT_VERCEL_CWD = "/vercel/sandbox"
+DEFAULT_SANDBOX_TIMEOUT_SECONDS = 2700  # 45 minutes total sandbox TTL (independent of per-command timeout)
+_MIN_SANDBOX_TIMEOUT_SECONDS = 300  # Vercel sandbox minimum useful TTL (5 minutes)
+_EXTEND_THRESHOLD_MAX_SECONDS = 1200  # Proactively extend when < min(20 min, ttl/2) remains
+_EXTEND_DURATION_SECONDS = 1800  # Extend by 30 minutes (or ttl if shorter)
+_EXTEND_FAILURE_COOLDOWN_SECONDS = 300  # Log/retry extend_timeout failure at most once per 5 minutes
 _DEFAULT_CONTAINER_DISK_MB = 51200
 _CREATE_RETRY_ATTEMPTS = 3
 _TRANSIENT_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -345,6 +350,30 @@ def multiplexed_gateway_credentials(home: Path) -> dict[str, str]:
         return _routed_credentials()
 
 
+def _resolve_sandbox_timeout_seconds(sandbox_timeout: float | None) -> int:
+    """Resolve total sandbox TTL in seconds (min 300s, default 2700s / 45 min).
+
+    Precedence: explicit ``sandbox_timeout`` (from ``terminal.sandbox_timeout`` config or caller)
+    -> ``VERCEL_SANDBOX_TIMEOUT`` env var -> ``DEFAULT_SANDBOX_TIMEOUT_SECONDS`` (2700s).
+    Kept separate from ``BaseEnvironment.timeout`` (per-command timeout) so a 180s command timeout
+    does not cap the entire sandbox's lifetime to 5 minutes.
+    """
+    if sandbox_timeout is not None and not isinstance(sandbox_timeout, bool):
+        try:
+            return max(int(sandbox_timeout), _MIN_SANDBOX_TIMEOUT_SECONDS)
+        except (TypeError, ValueError):
+            logger.warning("Vercel: invalid sandbox_timeout=%r; falling back to default %ds",
+                           sandbox_timeout, DEFAULT_SANDBOX_TIMEOUT_SECONDS)
+    raw_env = (os.environ.get("VERCEL_SANDBOX_TIMEOUT") or "").strip()
+    if raw_env:
+        try:
+            return max(int(raw_env), _MIN_SANDBOX_TIMEOUT_SECONDS)
+        except ValueError:
+            logger.warning("Vercel: invalid VERCEL_SANDBOX_TIMEOUT=%r; falling back to default %ds",
+                           raw_env, DEFAULT_SANDBOX_TIMEOUT_SECONDS)
+    return DEFAULT_SANDBOX_TIMEOUT_SECONDS
+
+
 def _is_terminal(status: Any) -> bool:
     S = _sandbox_status_type()
     return status in {S.ABORTED, S.FAILED, S.STOPPED}
@@ -365,13 +394,16 @@ class VercelSandboxEnvironment(BaseEnvironment):
     def __init__(self, runtime: str | None = None, cwd: str = DEFAULT_VERCEL_CWD, timeout: int = 60,
                  cpu: float = 1, memory: int = 5120, disk: int = _DEFAULT_CONTAINER_DISK_MB,
                  persistent_filesystem: bool = True, task_id: str = "default",
-                 image: str | None = None):
+                 image: str | None = None, sandbox_timeout: int | None = None):
         super().__init__(cwd=cwd, timeout=timeout)
         if disk not in {0, _DEFAULT_CONTAINER_DISK_MB}:
             raise ValueError(
                 "Vercel Sandbox does not support configurable container_disk. "
                 "Use the default shared setting.")
         self._persistent, self._task_id, self._requested_cwd = persistent_filesystem, task_id, cwd
+        self._sandbox_timeout_seconds = _resolve_sandbox_timeout_seconds(sandbox_timeout)
+        self._sandbox_expires_at: float = 0.0
+        self._extend_failed_until: float = 0.0
         self._lock = threading.Lock()
         self._sandbox: Sandbox | None = None
         self._workspace_root = self._remote_home = DEFAULT_VERCEL_CWD
@@ -384,7 +416,7 @@ class VercelSandboxEnvironment(BaseEnvironment):
             logger.warning("Vercel: terminal.vercel_runtime is deprecated by Vercel; set terminal.vercel_image "
                            "(default %s) instead", DEFAULT_VERCEL_IMAGE)
         self._create_kwargs = {
-            "timeout": max(timedelta(seconds=max(self.timeout, 0)), timedelta(minutes=5)),
+            "timeout": timedelta(seconds=self._sandbox_timeout_seconds),
             "runtime": runtime or None,
             "image": None if runtime else (image or DEFAULT_VERCEL_IMAGE),
             "resources": resources}
@@ -423,7 +455,10 @@ class VercelSandboxEnvironment(BaseEnvironment):
 
     def _attach_fresh_sandbox(self, requested_cwd: str) -> None:
         """Create a sandbox, tag it with its owner, wait until it runs, then wire cwd/home and the sync manager."""
+        created_at = time.monotonic()
         self._sandbox = self._create_sandbox()
+        self._sandbox_expires_at = created_at + self._sandbox_timeout_seconds
+        self._extend_failed_until = 0.0
         # Tagged before anything else can fail: every exit path from here on (a bad cwd probe, a
         # sync error, a crash) leaves a box the sweeper can attribute instead of an anonymous one.
         _tag_sandbox(self._sandbox, _owner_tags(self._task_id))
@@ -499,6 +534,42 @@ class VercelSandboxEnvironment(BaseEnvironment):
             return
         logger.info("Vercel: saved filesystem snapshot %s for task %s", snapshot_id, self._task_id)
 
+    def _maybe_extend_sandbox_timeout(self, sandbox: Sandbox) -> None:
+        """Proactively extend a live sandbox's TTL when remaining lifetime drops below the threshold.
+
+        Best-effort: plan hard-caps or transient SDK errors log at most once per cooldown and never
+        break command execution.
+        """
+        if self._sandbox_expires_at <= 0:
+            return
+        now = time.monotonic()
+        threshold = min(_EXTEND_THRESHOLD_MAX_SECONDS, self._sandbox_timeout_seconds / 2)
+        remaining = self._sandbox_expires_at - now
+        if remaining >= threshold:
+            return
+        if now < self._extend_failed_until:
+            return
+        extend_fn = getattr(sandbox, "extend_timeout", None)
+        if not callable(extend_fn):
+            return
+        extend_seconds = min(_EXTEND_DURATION_SECONDS, self._sandbox_timeout_seconds)
+        try:
+            extend_fn(timedelta(seconds=extend_seconds))
+        except Exception as exc:
+            self._extend_failed_until = now + _EXTEND_FAILURE_COOLDOWN_SECONDS
+            logger.warning(
+                "Vercel: failed to extend sandbox TTL by %ds for task %s (remaining %.0fs; "
+                "cooling down %ds): %s",
+                extend_seconds, self._task_id, remaining, _EXTEND_FAILURE_COOLDOWN_SECONDS, exc,
+            )
+            return
+        self._sandbox_expires_at = max(self._sandbox_expires_at, now) + extend_seconds
+        self._extend_failed_until = 0.0
+        logger.info(
+            "Vercel: extended sandbox TTL by %ds for task %s (new remaining ~%.0fs)",
+            extend_seconds, self._task_id, self._sandbox_expires_at - now,
+        )
+
     def _ensure_sandbox_ready(self) -> None:
         """Reuse a healthy sandbox; recreate when refresh fails or it hit a terminal state."""
         sandbox = self._sandbox
@@ -512,6 +583,7 @@ class VercelSandboxEnvironment(BaseEnvironment):
                 status = sandbox.status
                 if not _is_terminal(status):
                     self._wait_for_running()
+                    self._maybe_extend_sandbox_timeout(sandbox)
                     return
                 logger.warning("Vercel: sandbox entered state %s for task %s; recreating", status, self._task_id)
             # The old box is being abandoned, not resumed: destroy it so a recreate does not leave
@@ -623,6 +695,8 @@ class VercelSandboxEnvironment(BaseEnvironment):
                     logger.warning("Vercel: sync_back failed for task %s: %s", self._task_id, exc)
             self._sandbox = None
             self._sync_manager = None
+            self._sandbox_expires_at = 0.0
+            self._extend_failed_until = 0.0
         if sandbox is None:
             return
         self._snapshot_sandbox(sandbox)

@@ -74,6 +74,9 @@ class TurnRetryState:
     auth_failover_attempted: bool = False
     # Post-exhaustion auto-recovery cycles spent on this API call (agent.auto_recovery_cycles caps it).
     auto_recovery_cycles_used: int = 0
+    # Original max_retries saved before a short transient capacity 429 raised the ceiling, so a
+    # later non-capacity error (e.g. a hard cloud quota wall) restores fast-fail semantics.
+    short_capacity_base_max_retries: int | None = None
 
     # Restart signals (read by the outer loop after the attempt)
     restart_with_compressed_messages: bool = False
