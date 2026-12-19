@@ -49,3 +49,18 @@ def test_container_resources_reach_sandbox_create(create_calls, cpu, memory, vcp
         assert isinstance(resources, sandbox_sdk.Resources)
         assert resources.vcpus == vcpus
         assert resources.memory == expected_memory
+
+
+def test_default_45m_ttl_and_extend_timeout_bind_to_real_sdk(create_calls, monkeypatch):
+    from datetime import timedelta
+
+    monkeypatch.delenv("VERCEL_SANDBOX_TIMEOUT", raising=False)
+    with pytest.raises(_CreateCalled):
+        vercel_sandbox.VercelSandboxEnvironment(timeout=180, persistent_filesystem=False)
+
+    assert create_calls[0]["timeout"] == timedelta(seconds=2700)
+    # Verify our extend_timeout call shape binds cleanly against the real SDK signature.
+    bound = inspect.signature(sandbox_sdk.Sandbox.extend_timeout).bind(
+        object(), timedelta(seconds=vercel_sandbox._EXTEND_DURATION_SECONDS)
+    )
+    assert bound.arguments["duration"] == timedelta(seconds=1800)

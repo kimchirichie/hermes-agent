@@ -23,7 +23,10 @@ from agent.credential_auth_recovery import key_was_judged, refresh_after_401
 from agent.fast_mode import fast_mode_unprovisioned, mark_fast_mode_unavailable
 from agent.model_metadata import is_output_cap_error, parse_available_output_tokens_from_error
 from agent.native_compaction import is_native_compaction_rejection, native_compaction_enabled
-from agent.retry_utils import is_zai_coding_overload_error, zai_coding_overload_retry_ceiling
+from agent.retry_utils import (
+    is_short_transient_capacity_429, is_zai_coding_overload_error, short_capacity_429_retry_ceiling,
+    zai_coding_overload_retry_ceiling,
+)
 from agent.error_classifier import CONTEXT_PRESSURE_REASONS, FailoverReason, classify_api_error
 from agent.error_surface import auth_kind
 from agent.message_sanitization import (
@@ -1417,6 +1420,7 @@ def log_api_error_attempt(
 _ZAI_POLICY_NOTES = {
     "zai_coding_overload_long": " (Z.AI Coding overload adaptive long backoff)",
     "zai_coding_overload_short": " (Z.AI Coding overload short retry)",
+    "short_capacity_429": " (short transient capacity backoff)",
 }
 
 
@@ -1438,19 +1442,21 @@ def reset_hint(api_error: Exception) -> str:
 def compute_error_backoff(
     agent: Any, api_error: Exception, *, retry_count: int, max_retries: int, is_rate_limited: bool,
     is_zai_coding_overload: bool, base_url: Any, model: Any,
+    is_short_capacity_429: bool = False,
 ) -> float:
     """Pick the wait before the next API retry and announce it. Retry-After wins for
     rate limits and any other retryable error (capped at ``RETRY_AFTER_CAP_S``), except a
     CDN-generated error page met by an attended turn: its first one per turn retries in under a
-    second; otherwise
-    jittered backoff, replaced by the adaptive policy for 429s / Z.AI overloads. Retries are
-    buffered (replayed only if every retry fails); a long Z.AI Coding wait or a non-rate-limit
+    second; otherwise jittered backoff, replaced by the adaptive policy for 429s / Z.AI overloads
+    and jittered short capacity backoff for transient local capacity 429s. Retries are buffered
+    (replayed only if every retry fails); a long Z.AI Coding wait or a non-rate-limit
     ``Retry-After`` over ``LIVE_RETRY_WAIT_CAP_S`` is announced when it starts."""
     # Imported lazily so tests that patch ``agent.retry_utils.jittered_backoff`` /
-    # ``adaptive_rate_limit_backoff`` (incl. the run_agent conftest fast-backoff fixture) intercept.
+    # ``adaptive_rate_limit_backoff`` / ``short_capacity_429_backoff`` (incl. the run_agent
+    # conftest fast-backoff fixture) intercept.
     from agent.retry_utils import (
         LIVE_RETRY_WAIT_CAP_S, RETRY_AFTER_CAP_S, adaptive_rate_limit_backoff, jittered_backoff,
-        edge_error_page, provider_retry_after_seconds,
+        edge_error_page, provider_retry_after_seconds, short_capacity_429_backoff,
     )
     from agent.session_source import is_attended
     from hermes_cli.anon_auth import on_free_model
@@ -1464,20 +1470,24 @@ def compute_error_backoff(
         _retry_after = min(_retry_after, RETRY_AFTER_CAP_S)
     wait_time = _retry_after if _retry_after is not None else jittered_backoff(retry_count, base_delay=2.0, max_delay=60.0)
     _backoff_policy = None
-    _adaptive = is_rate_limited or is_zai_coding_overload
+    _adaptive = is_rate_limited or is_zai_coding_overload or is_short_capacity_429
     if (not _adaptive and agent._edge_page_fast_retry_used is not True
             and is_attended(agent) and edge_error_page(api_error)):
         # Cloudflare's 5xx page always says ``retry_after: 60``; a person watching the turn gets one
         # quick retry per turn, and any later failure waits out the cooldown as before.
         agent._edge_page_fast_retry_used = True
         _retry_after, wait_time = None, jittered_backoff(1, base_delay=0.5, max_delay=0.5)
-    if _adaptive and _retry_after is None:
+    if is_short_capacity_429:
+        wait_time = short_capacity_429_backoff(api_error)
+        _backoff_policy = "short_capacity_429"
+    elif _adaptive and _retry_after is None:
         wait_time, _backoff_policy = adaptive_rate_limit_backoff(
             retry_count, base_url=str(base_url), model=model, error=api_error, default_wait=wait_time,
         )
     _reset = reset_hint(api_error) if _adaptive else ""
     _free_busy = is_rate_limited and on_free_model(agent, base_url)
     _wait_reason = ("The free model is busy" if _free_busy
+                    else "Provider at capacity" if is_short_capacity_429
                     else "Provider overloaded" if is_zai_coding_overload and not is_rate_limited else "Rate limited")
     if _adaptive:
         _policy_note = _ZAI_POLICY_NOTES.get(_backoff_policy or "", "")
@@ -1658,6 +1668,7 @@ class ClassifiedErrorVerdict:
     is_rate_limited: bool
     wrapped_output_cap_budget: Optional[int]
     is_zai_coding_overload: bool
+    is_short_capacity_429: bool = False
 
 
 _RATE_LIMIT_REASONS = frozenset({
@@ -1796,6 +1807,7 @@ def route_classified_error(
     is_rate_limited = False
     _wrapped_output_cap_budget = None
     _is_zai_coding_overload = False
+    _is_short_capacity_429 = False
     status_code = getattr(api_error, "status_code", None)
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ClassifiedErrorVerdict:
@@ -1807,6 +1819,7 @@ def route_classified_error(
             provider_overflow_recovery_pending=_provider_overflow_recovery_pending,
             is_rate_limited=is_rate_limited, wrapped_output_cap_budget=_wrapped_output_cap_budget,
             is_zai_coding_overload=_is_zai_coding_overload,
+            is_short_capacity_429=_is_short_capacity_429,
         )
 
     def _fallback_break() -> ClassifiedErrorVerdict:
@@ -1910,9 +1923,25 @@ def route_classified_error(
     if _is_zai_coding_overload:
         max_retries = max(max_retries, zai_coding_overload_retry_ceiling())
     _err_ctx = getattr(classified, "error_context", None) or {}
+    # Short transient local-Spark capacity 429s (e.g. ``spark pair cd at capacity (4/pair),
+    # retry after 5s``) get up to 5 jittered in-place retries even when ``api_max_retries: 1``.
+    # Hard cloud quota walls are excluded inside ``is_short_transient_capacity_429``.
+    _is_short_capacity_429 = (
+        not _is_zai_coding_overload
+        and not _err_ctx.get("welcome_refusal")
+        and classified.reason in (FailoverReason.overloaded, FailoverReason.rate_limit)
+        and is_short_transient_capacity_429(api_error)
+    )
+    if _is_short_capacity_429:
+        if getattr(_retry, "short_capacity_base_max_retries", None) is None:
+            _retry.short_capacity_base_max_retries = max_retries
+        max_retries = max(max_retries, short_capacity_429_retry_ceiling())
+    elif getattr(_retry, "short_capacity_base_max_retries", None) is not None and not _is_zai_coding_overload:
+        max_retries = _retry.short_capacity_base_max_retries
+        _retry.short_capacity_base_max_retries = None
     _should_fallback = (
-        (is_rate_limited and _wrapped_output_cap_budget is None)
-        or (_is_transport_failure and retry_count >= 2)
+        (is_rate_limited and _wrapped_output_cap_budget is None and not _is_short_capacity_429)
+        or (_is_transport_failure and retry_count >= 2 and not _is_short_capacity_429)
     ) and not _err_ctx.get("usage_window") and not _err_ctx.get("hook_declines_fallback")  # never switch models on a plan limit or hook opt-out
     if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
         # No eager fallback while credential pool rotation may recover. Exception: an

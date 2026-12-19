@@ -76,6 +76,9 @@ class TurnRetryState:
     auto_recovery_cycles_used: int = 0
     # Seconds this API call already spent waiting for the network (agent.offline_wait_minutes caps it).
     offline_waited_s: float = 0.0
+    # Original max_retries saved before a short transient capacity 429 raised the ceiling, so a
+    # later non-capacity error (e.g. a hard cloud quota wall) restores fast-fail semantics.
+    short_capacity_base_max_retries: int | None = None
 
     # Restart signals (read by the outer loop after the attempt)
     restart_with_compressed_messages: bool = False

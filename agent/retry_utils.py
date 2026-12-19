@@ -28,6 +28,44 @@ _jitter_lock = threading.Lock()
 _ZAI_CODING_OVERLOAD_LONG_BACKOFF = (30.0, 60.0, 90.0, 120.0)
 _ZAI_CODING_OVERLOAD_SHORT_ATTEMPTS = 3
 
+# Short transient local-Spark capacity 429s (e.g. ``spark pair cd at capacity (4/pair),
+# retry after 5s``) must ride out brief slot-contention blips in place even when a profile
+# pins ``agent.api_max_retries: 1`` for fast failover on hard cloud walls. Hard cloud quota /
+# billing walls are explicitly excluded so they keep failing fast to rc=75.
+_SHORT_CAPACITY_429_MAX_RETRIES = 5  # 5 in-place retries (6 attempts total)
+_SHORT_CAPACITY_429_MAX_DELAY_S = 30.0
+_SHORT_CAPACITY_429_MIN_SLEEP_S = 5.0
+_SHORT_CAPACITY_429_CAP_SLEEP_S = 20.0
+_SHORT_CAPACITY_429_JITTER_MIN_S = 1.0
+_SHORT_CAPACITY_429_JITTER_MAX_S = 4.0
+
+_HARD_QUOTA_WALL_RE = re.compile(r"monthly.{0,80}allowance", re.IGNORECASE)
+_HARD_QUOTA_WALL_PATTERNS = (
+    "insufficient_quota", "insufficient quota", "insufficient credits",
+    "insufficient balance", "insufficient funds", "credit balance",
+    "credits exhausted", "credits have been exhausted", "no usable credits",
+    "billing", "over their rate-limit windows", "over its rate-limit window",
+    "rate-limit windows", "quota_exhausted", "terminal_quota_exhausted",
+    "exceeded your current quota", "quota exceeded", "quota_exceeded",
+    "usage_limit_reached", "daily limit", "daily quota", "weekly limit",
+    "weekly usage limit", "monthly limit", "spending limit", "budget limit",
+    "payment required", "out of extra usage", "plan does not include",
+)
+_HARD_QUOTA_WALL_CODES = frozenset({
+    "insufficient_quota", "billing_not_active", "payment_required",
+    "insufficient_credits", "credit_balance_exhausted",
+    "terminal_quota_exhausted", "usage_limit_reached",
+})
+_SPARK_CAPACITY_RE = re.compile(
+    r"\bspark\s+pair\b.{0,80}\bat\s+capacity\b"
+    r"|\bspark[-_\s]?(?:box|pair)\b.{0,80}\b(?:at\s+capacity|over\s+capacity|capacity|busy|overloaded)\b",
+    re.IGNORECASE,
+)
+_SHORT_RETRY_AFTER_TEXT_RE = re.compile(
+    r"\bretry\s+after\s+(\d+(?:\.\d+)?)\s*(?:sec|secs|seconds|s\b)",
+    re.IGNORECASE,
+)
+
 
 def parse_retry_after_seconds(value_or_headers: Any) -> Optional[float]:
     """Parse a ``Retry-After`` value (numeric / HTTP-date) or a headers mapping (both casings tried) into
@@ -225,6 +263,96 @@ def zai_coding_overload_retry_ceiling(short_attempts: int = _ZAI_CODING_OVERLOAD
     because the loop gives up when ``retry_count >= ceiling`` BEFORE computing the attempt's
     backoff (the default ``api_max_retries`` of 3 equals ``short_attempts``)."""
     return short_attempts + len(_ZAI_CODING_OVERLOAD_LONG_BACKOFF) + 1
+
+
+def _error_status_code(error: Any) -> Optional[int]:
+    for candidate in (
+        getattr(error, "status_code", None),
+        getattr(getattr(error, "response", None), "status_code", None),
+    ):
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            return candidate
+    return None
+
+
+def _error_code_str(error: Any) -> str:
+    body = getattr(error, "body", None)
+    if isinstance(body, dict):
+        nested = body.get("error")
+        code = (nested if isinstance(nested, dict) else body).get("code")
+        if isinstance(code, str) and code.strip():
+            return code.strip().lower()
+    code = getattr(error, "code", None)
+    return code.strip().lower() if isinstance(code, str) and code.strip() else ""
+
+
+def short_capacity_429_retry_after_seconds(error: Any) -> Optional[float]:
+    """Declared retry-after seconds for a short transient capacity 429: header/body field,
+    falling back to ``retry after Ns`` in the flattened error text."""
+    delay = provider_retry_after_seconds(error)
+    if delay is not None:
+        return delay
+    match = _SHORT_RETRY_AFTER_TEXT_RE.search(_error_text(error))
+    if match is not None:
+        val = float(match.group(1))
+        return val if val > 0 else None
+    return None
+
+
+def is_short_transient_capacity_429(error: Any) -> bool:
+    """True for short transient local-Spark capacity 429s (e.g. ``spark pair cd at capacity
+    (4/pair), retry after 5s`` or ``retry after <=30s``) that should ride out brief slot
+    contention in place. Hard cloud quota / billing walls always return False."""
+    text = _error_text(error)
+    status = _error_status_code(error)
+    if status is not None:
+        if status != 429:
+            return False
+    elif (
+        type(error).__name__ != "RateLimitError"
+        and "http 429" not in text
+        and "error code: 429" not in text
+    ):
+        return False
+
+    if _error_code_str(error) in _HARD_QUOTA_WALL_CODES:
+        return False
+    if _HARD_QUOTA_WALL_RE.search(text) or any(p in text for p in _HARD_QUOTA_WALL_PATTERNS):
+        return False
+
+    retry_after = short_capacity_429_retry_after_seconds(error)
+    if retry_after is not None and retry_after > _SHORT_CAPACITY_429_MAX_DELAY_S:
+        return False
+    if retry_after is None:
+        reset_delay = reset_delay_from_message(text)
+        if reset_delay is not None and reset_delay > _SHORT_CAPACITY_429_MAX_DELAY_S:
+            return False
+
+    if _SPARK_CAPACITY_RE.search(text):
+        return True
+    if _SHORT_RETRY_AFTER_TEXT_RE.search(text) and retry_after is not None and retry_after <= _SHORT_CAPACITY_429_MAX_DELAY_S:
+        return True
+    if ("at capacity" in text or "over capacity" in text) and retry_after is not None and retry_after <= _SHORT_CAPACITY_429_MAX_DELAY_S:
+        return True
+    return False
+
+
+def short_capacity_429_backoff(error: Any) -> float:
+    """Jittered backoff for a short transient capacity 429:
+    ``min(max(retry_after, 5) + uniform(1, 4), 20)`` seconds, decorrelated across workers."""
+    global _jitter_counter
+    with _jitter_lock:
+        _jitter_counter += 1
+        tick = _jitter_counter
+    seed = (time.time_ns() ^ (tick * 0x9E3779B9)) & 0xFFFFFFFF
+    jitter = random.Random(seed).uniform(_SHORT_CAPACITY_429_JITTER_MIN_S, _SHORT_CAPACITY_429_JITTER_MAX_S)
+    retry_after = short_capacity_429_retry_after_seconds(error) or 0.0
+    return min(max(retry_after, _SHORT_CAPACITY_429_MIN_SLEEP_S) + jitter, _SHORT_CAPACITY_429_CAP_SLEEP_S)
+
+
+def short_capacity_429_retry_ceiling() -> int:
+    """Retry-loop ceiling for short transient capacity 429s: 1 initial attempt + 5 retries = 6."""
+    return _SHORT_CAPACITY_429_MAX_RETRIES + 1
 
 
 # A wait longer than this is one a person feels: a non-rate-limit Retry-After this long is announced

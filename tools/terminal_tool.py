@@ -1015,6 +1015,11 @@ def _get_env_config() -> dict[str, Any]:
         "daytona_image": _tenv("TERMINAL_DAYTONA_IMAGE", default_image),
         "vercel_runtime": _tenv("TERMINAL_VERCEL_RUNTIME", "").strip(),
         "vercel_image": _tenv("TERMINAL_VERCEL_IMAGE", "").strip(),
+        "sandbox_timeout": (
+            _parse_env_var("TERMINAL_SANDBOX_TIMEOUT", "0")
+            if _tenv("TERMINAL_SANDBOX_TIMEOUT", "").strip()
+            else None
+        ),
         "cwd": cwd,
         "host_cwd": host_cwd,
         "docker_mount_cwd_to_workspace": mount_docker_cwd,

@@ -10,6 +10,7 @@ import tarfile
 import threading
 import types
 from dataclasses import dataclass
+from datetime import timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import SimpleNamespace
@@ -66,6 +67,8 @@ class _FakeSandbox:
         self.snapshot_side_effects: list[object] = []
         self.snapshot_id = "snap_default"
         self.refresh_calls = 0
+        self.extend_timeout_calls: list[object] = []
+        self.extend_timeout_side_effects: list[object] = []
         self.wait_for_status_calls: list[tuple[object, object, object]] = []
         self.wait_for_status_side_effects: list[object] = []
 
@@ -74,6 +77,15 @@ class _FakeSandbox:
 
     def refresh(self) -> None:
         self.refresh_calls += 1
+
+    def extend_timeout(self, duration) -> None:
+        self.extend_timeout_calls.append(duration)
+        if self.extend_timeout_side_effects:
+            effect = self.extend_timeout_side_effects.pop(0)
+            if isinstance(effect, Exception):
+                raise effect
+            if callable(effect):
+                effect(duration)
 
     def wait_for_status(self, status: _FakeSandboxStatus | str, *, timeout, poll_interval) -> None:
         self.wait_for_status_calls.append((status, timeout, poll_interval))
@@ -862,3 +874,174 @@ class TestRetireAtTeardown:
         env.cleanup()
 
         assert vercel_module._load_snapshots() == {"task-123": "snap_keep"}
+
+
+class TestSandboxTimeoutAndExtension:
+    """Sandbox total TTL is decoupled from per-command ``timeout`` (default 45m, not 5m)
+    and proactively extended via ``sandbox.extend_timeout()`` before expiry."""
+
+    def test_default_ttl_is_45_minutes_even_when_command_timeout_is_180s(
+        self, make_env, vercel_sdk, monkeypatch
+    ):
+        monkeypatch.delenv("VERCEL_SANDBOX_TIMEOUT", raising=False)
+
+        env = make_env(timeout=180)
+
+        assert env.timeout == 180
+        assert vercel_sdk.create_kwargs[-1]["timeout"] == timedelta(seconds=2700)
+
+    def test_custom_sandbox_timeout_and_minimum_floor(self, make_env, vercel_sdk, monkeypatch):
+        monkeypatch.delenv("VERCEL_SANDBOX_TIMEOUT", raising=False)
+
+        env_custom = make_env(timeout=180, sandbox_timeout=1800)
+        assert env_custom.timeout == 180
+        assert vercel_sdk.create_kwargs[-1]["timeout"] == timedelta(seconds=1800)
+
+        env_floor = make_env(timeout=180, sandbox_timeout=60)
+        assert vercel_sdk.create_kwargs[-1]["timeout"] == timedelta(seconds=300)
+        assert env_floor._sandbox_timeout_seconds == 300
+
+    def test_env_var_overrides_default_and_explicit_arg_overrides_env(
+        self, make_env, vercel_sdk, monkeypatch
+    ):
+        monkeypatch.setenv("VERCEL_SANDBOX_TIMEOUT", "3600")
+        make_env(timeout=180)
+        assert vercel_sdk.create_kwargs[-1]["timeout"] == timedelta(seconds=3600)
+
+        # Explicit sandbox_timeout beats VERCEL_SANDBOX_TIMEOUT.
+        make_env(timeout=180, sandbox_timeout=1500)
+        assert vercel_sdk.create_kwargs[-1]["timeout"] == timedelta(seconds=1500)
+
+        # Unparseable env falls back safely to default 45 minutes.
+        monkeypatch.setenv("VERCEL_SANDBOX_TIMEOUT", "not-a-number")
+        make_env(timeout=180)
+        assert vercel_sdk.create_kwargs[-1]["timeout"] == timedelta(seconds=2700)
+
+    def test_terminal_sandbox_timeout_config_bridges_to_vercel_builder(
+        self, vercel_module, vercel_sdk, monkeypatch
+    ):
+        from terminal_backends.lifecycle import _create_configured_env
+        from tools.terminal_tool import _get_env_config
+
+        monkeypatch.setenv("TERMINAL_ENV", "vercel_sandbox")
+        monkeypatch.setenv("TERMINAL_TIMEOUT", "180")
+        monkeypatch.setenv("TERMINAL_SANDBOX_TIMEOUT", "3300")
+        monkeypatch.setenv("TERMINAL_LIFETIME_SECONDS", "3600")
+
+        cfg = _get_env_config()
+        assert cfg["sandbox_timeout"] == 3300
+        env = _create_configured_env(
+            cfg, "vercel_sandbox", image="", cwd=cfg["cwd"], timeout=cfg["timeout"],
+            task_id="t-cfg", host_cwd=None,
+        )
+        try:
+            assert env.timeout == 180
+            assert env._hermes_lifetime_seconds == 3600
+            assert vercel_sdk.create_kwargs[-1]["timeout"] == timedelta(seconds=3300)
+        finally:
+            env._sync_manager = None
+            env.cleanup()
+
+    def test_proactive_extend_timeout_fires_when_remaining_ttl_is_low(
+        self, make_env, vercel_module, vercel_sdk, monkeypatch
+    ):
+        now = [1000.0]
+        monkeypatch.setattr(vercel_module.time, "monotonic", lambda: now[0])
+        monkeypatch.delenv("VERCEL_SANDBOX_TIMEOUT", raising=False)
+
+        env = make_env(timeout=180)
+        sandbox = vercel_sdk.current
+        assert env._sandbox_expires_at == pytest.approx(1000.0 + 2700.0)
+
+        # 10 min elapsed -> 35 min remaining (>= 20 min threshold): no extension yet.
+        now[0] = 1600.0
+        sandbox.run_command_side_effects.append(_cwd_result("ok-1"))
+        res1 = env.execute("echo ok-1")
+        assert res1["returncode"] == 0
+        assert sandbox.extend_timeout_calls == []
+
+        # 26 min elapsed -> 19 min remaining (< 20 min threshold): extends by 30 min.
+        now[0] = 1000.0 + 1560.0
+        sandbox.run_command_side_effects.append(_cwd_result("ok-2"))
+        res2 = env.execute("echo ok-2")
+        assert res2["returncode"] == 0
+        assert sandbox.extend_timeout_calls == [timedelta(seconds=1800)]
+        assert env._sandbox_expires_at == pytest.approx(1000.0 + 2700.0 + 1800.0)
+
+        # Immediate next command has 49 min left -> no duplicate extension call.
+        now[0] += 30.0
+        sandbox.run_command_side_effects.append(_cwd_result("ok-3"))
+        res3 = env.execute("echo ok-3")
+        assert res3["returncode"] == 0
+        assert len(sandbox.extend_timeout_calls) == 1
+
+    def test_extend_timeout_failure_degrades_gracefully_with_cooldown(
+        self, make_env, vercel_module, vercel_sdk, monkeypatch
+    ):
+        now = [2000.0]
+        monkeypatch.setattr(vercel_module.time, "monotonic", lambda: now[0])
+        monkeypatch.delenv("VERCEL_SANDBOX_TIMEOUT", raising=False)
+
+        env = make_env(timeout=180)
+        sandbox = vercel_sdk.current
+        sandbox.extend_timeout_side_effects.append(RuntimeError("plan max duration reached"))
+
+        # Low remaining TTL triggers extend_timeout, which raises, yet command still succeeds.
+        now[0] = 2000.0 + 1600.0
+        sandbox.run_command_side_effects.append(_cwd_result("still-works"))
+        res1 = env.execute("echo still-works")
+        assert res1["returncode"] == 0
+        assert res1["output"] == "still-works\n"
+        assert len(sandbox.extend_timeout_calls) == 1
+
+        # Within the 300s failure cooldown, another command does not hammer extend_timeout.
+        now[0] += 60.0
+        sandbox.run_command_side_effects.append(_cwd_result("cooldown-ok"))
+        res2 = env.execute("echo cooldown-ok")
+        assert res2["returncode"] == 0
+        assert len(sandbox.extend_timeout_calls) == 1
+
+        # After cooldown lapses, it may retry cleanly.
+        now[0] += 300.0
+        sandbox.run_command_side_effects.append(_cwd_result("post-cooldown"))
+        res3 = env.execute("echo post-cooldown")
+        assert res3["returncode"] == 0
+        assert len(sandbox.extend_timeout_calls) == 2
+
+    def test_idle_reaper_honors_env_profile_lifetime_over_default(self, monkeypatch):
+        """A sandbox created under a profile with lifetime_seconds=3600 survives a reaper tick
+        using the default 300s lifetime (the daemon reaper thread runs outside profile scope)."""
+        import time
+        from terminal_backends import lifecycle
+        from tools import terminal_tool
+
+        cleaned: list[str] = []
+
+        class _Env:
+            def __init__(self, name: str, lifetime: int):
+                self.name = name
+                self._hermes_lifetime_seconds = lifetime
+
+            def cleanup(self) -> None:
+                cleaned.append(self.name)
+
+        monkeypatch.setattr(terminal_tool, "_active_environments", {})
+        monkeypatch.setattr(terminal_tool, "_last_activity", {})
+        monkeypatch.setattr(terminal_tool, "_calls_in_flight", {})
+
+        now = time.time()
+        terminal_tool._active_environments["worker-sbx"] = _Env("worker-sbx", 3600)
+        terminal_tool._last_activity["worker-sbx"] = now - 600  # 10 min idle (< 60 min)
+        terminal_tool._active_environments["default-sbx"] = _Env("default-sbx", 300)
+        terminal_tool._last_activity["default-sbx"] = now - 600  # 10 min idle (> 5 min)
+
+        lifecycle._cleanup_inactive_envs(lifetime_seconds=300)
+
+        assert cleaned == ["default-sbx"]
+        assert "worker-sbx" in terminal_tool._active_environments
+
+        # Once past 3600s idle, worker-sbx is reaped normally.
+        terminal_tool._last_activity["worker-sbx"] = now - 3700
+        lifecycle._cleanup_inactive_envs(lifetime_seconds=300)
+        assert cleaned == ["default-sbx", "worker-sbx"]
+        assert terminal_tool._active_environments == {}
