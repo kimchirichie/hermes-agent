@@ -94,6 +94,13 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
         drain_legacy_pending()
     except Exception as _legacy_exc:
         _sched.logger.warning("Legacy Bot Chat pending drain failed: %s", _legacy_exc, exc_info=True)
+    # An inline Bot Chat delivery's outcome arrives after its run, on the target owner's receipt;
+    # write a terminal receipt back onto the job and ledger here (cron/bot_chat_settle.py).
+    try:
+        from cron.bot_chat_settle import settle_bot_chat_deliveries
+        settle_bot_chat_deliveries()
+    except Exception as _settle_exc:
+        _sched.logger.warning("Bot Chat receipt settlement failed: %s", _settle_exc, exc_info=True)
     _sched._maybe_reap_dead_owners()
 
 
