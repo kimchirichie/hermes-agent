@@ -19,6 +19,7 @@ def sandbox_lifecycle_defaults() -> dict:
             "vercel": {
                 "api_base": "https://api.vercel.com",
                 "timeout_seconds": 60,
+                # Total attempts, not extra retries: 1 means one try with no retry.
                 "retries": 3,
             },
             "docker": {

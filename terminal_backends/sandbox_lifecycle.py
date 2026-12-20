@@ -14,7 +14,7 @@ can replace a cloud one without touching callers::
         vercel:
           api_base: https://api.vercel.com
           timeout_seconds: 60
-          retries: 3
+          retries: 3                # total attempts (1 = one try, no retry)
         # Shape for a local ephemeral-container host (e.g. Docker on a Mac Studio); accepted
         # by the schema here, with no implementation in this tree yet:
         docker:
@@ -302,7 +302,9 @@ class VercelSandboxLifecycle(SandboxLifecycleProvider):
       ``DELETE /v2/sandboxes/snapshots/{id}`` (``teamId``)
 
     A 404 on either delete means the object is already gone and counts as success. Transient
-    failures (408/425/429/5xx, transport errors) retry ``retries`` times with backoff.
+    failures (408/425/429/5xx, transport errors) retry with backoff. The ``retries`` setting
+    is the TOTAL number of attempts (not extra retries after a first try), so ``retries: 1``
+    means a single attempt with no retry at all.
     """
 
     name = "vercel"
