@@ -312,6 +312,49 @@ def test_max_runtime_terminates_overrun_worker(kanban_home):
         _kb._pid_alive = original_alive
 
 
+def test_enforce_max_runtime_applies_default_cap_when_null(monkeypatch, tmp_path):
+    """A running task created with max_runtime_seconds=None still gets reaped
+    once elapsed exceeds DEFAULT_MAX_RUNTIME_SECONDS (or env override)."""
+    monkeypatch.setenv("HERMES_KANBAN_DEFAULT_MAX_RUNTIME_SECONDS", "60")
+    killed = []
+
+    def _signal_fn(pid, sig):
+        killed.append((pid, sig))
+
+    import hermes_cli.kanban_db as _kb
+    original_alive = _kb._pid_alive
+    _kb._pid_alive = lambda pid: False
+
+    try:
+        conn = kbc.connect()
+        try:
+            tid = kb.create_task(
+                conn, title="uncapped job", assignee="worker",
+                max_runtime_seconds=None,
+            )
+            kb.claim_task(conn, tid)
+            kbd._set_worker_pid(conn, tid, os.getpid())
+            old_started = int(time.time()) - 120
+            with kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET started_at = ? WHERE id = ?", (old_started, tid))
+                conn.execute(
+                    "UPDATE task_runs SET started_at = ? "
+                    "WHERE id = (SELECT current_run_id FROM tasks WHERE id = ?)",
+                    (old_started, tid),
+                )
+
+            timed_out = kbd.enforce_max_runtime(conn, signal_fn=_signal_fn)
+            assert tid in timed_out
+            assert killed and killed[0][0] == os.getpid()
+            events = kb.list_events(conn, tid)
+            to_event = next(e for e in events if e.kind == "timed_out")
+            assert to_event.payload["limit_seconds"] == 60
+        finally:
+            conn.close()
+    finally:
+        _kb._pid_alive = original_alive
+
+
 
 
 
