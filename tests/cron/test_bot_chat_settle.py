@@ -43,12 +43,13 @@ def _write_receipt(home: Path, delivery_id: str, status: str, **extra) -> None:
 
 
 def _queued_job(home: Path, *, target="bot-chat:(own)", receipt_status="queued",
-                job_status="delivery_queued", receipt_home=None, **receipt_extra):
+                job_status="delivery_queued", receipt_home=None, run_success=True,
+                **receipt_extra):
     """A job whose latest run queued an inline Bot Chat delivery under its derived receipt id."""
     job = J.create_job(prompt=None, schedule="every 1h", name="standup-deck", script="fire.sh",
                        no_agent=True, deliver=target)
     execution = executions.create_execution(job["id"], source="builtin")
-    executions.finish_execution(execution["id"], success=True, delivery_outcome="queued")
+    executions.finish_execution(execution["id"], success=run_success, delivery_outcome="queued")
     target_home = receipt_home or home
     key = settle._receipt_key(home.resolve(), job["id"], execution["id"], target_home)
     if receipt_status is not None:
@@ -196,6 +197,83 @@ def test_unreadable_receipt_leaves_only_its_job_queued(tmp_path, monkeypatch):
     assert executions.get_execution(broken_execution)["delivery_outcome"] == "queued"
     assert J.get_job(good["id"])["last_status"] == "ok"
     assert executions.get_execution(good_exec["id"])["delivery_outcome"] == "delivered"
+
+
+def test_a_failed_failure_notice_never_queues_a_second_notice(tmp_path, monkeypatch):
+    """A queued failure notice (diagnostic receipt) that failed records the failure and stops.
+
+    ``record_delivery_result`` is told the send was a failure notice, so it never opens an
+    incident or queues another delivery-failure notice for it.
+    """
+    from cron import delivery_outcome
+
+    calls = []
+    monkeypatch.setattr(delivery_outcome, "record_delivery_result",
+                        lambda job, execution_id, error, **kwargs: calls.append(
+                            (job["id"], execution_id, error, kwargs)))
+    home = _home(tmp_path, monkeypatch)
+    job, execution_id, _key = _queued_job(
+        home, job_status="error", receipt_status="failed", error="owner refused the turn",
+        notification_category="diagnostic", run_success=False)
+
+    assert settle.settle_bot_chat_deliveries() == 1
+    stored = J.get_job(job["id"])
+    assert stored["last_status"] == "error"
+    assert stored["last_delivery_queued"] is None
+    assert "owner refused the turn" in stored["last_delivery_error"]
+    assert executions.get_execution(execution_id)["delivery_outcome"] == "failed"
+    assert len(calls) == 1
+    _job_id, _execution_id, _error, kwargs = calls[0]
+    assert kwargs.get("for_failure") is True
+    assert kwargs.get("direct") is True
+    assert kwargs.get("uncertain") is False
+
+
+def test_an_ambiguous_receipt_is_reported_as_uncertain(tmp_path, monkeypatch):
+    from cron import delivery_outcome
+
+    calls = []
+    monkeypatch.setattr(delivery_outcome, "record_delivery_result",
+                        lambda job, execution_id, error, **kwargs: calls.append(kwargs))
+    home = _home(tmp_path, monkeypatch)
+    _job, _execution_id, _key = _queued_job(home, receipt_status="ambiguous",
+                                            reason="owner died mid-turn")
+
+    assert settle.settle_bot_chat_deliveries() == 1
+    assert len(calls) == 1
+    assert calls[0].get("uncertain") is True
+    assert calls[0].get("for_failure") is False
+
+
+def test_settling_while_the_run_is_still_in_flight_leaves_the_booking(tmp_path, monkeypatch):
+    """The sweep must not clear a booking whose execution row is still running: the run's own
+    ``mark_job_run``/``finish_execution`` would then leave the ledger at ``queued`` with nothing
+    booking its receipt any more. Once the row turns terminal, the next tick settles it."""
+    home = _home(tmp_path, monkeypatch)
+    job = J.create_job(prompt=None, schedule="every 1h", name="standup-deck", script="fire.sh",
+                       no_agent=True, deliver="bot-chat:(own)")
+    execution = executions.create_execution(job["id"], source="builtin")
+    key = settle._receipt_key(home.resolve(), job["id"], execution["id"], home.resolve())
+    _write_receipt(home, key, "settled", reply="done")
+    job.update(last_status="delivery_queued", last_run_at=J._hermes_now().isoformat(),
+               last_delivery_queued={"bot-chat:(own)": {"status": "queued", "delivery_id": key}})
+    J.save_jobs([job])
+
+    assert settle.settle_bot_chat_deliveries() == 0
+    stored = J.get_job(job["id"])
+    assert stored["last_status"] == "delivery_queued"
+    assert stored["last_delivery_queued"] == {
+        "bot-chat:(own)": {"status": "queued", "delivery_id": key}}
+    assert executions.get_execution(execution["id"])["delivery_outcome"] is None
+
+    # The run finishes its own bookkeeping: terminal row, queued outcome (as mark_job_run's
+    # caller writes it from the in-memory job).
+    executions.finish_execution(execution["id"], success=True, delivery_outcome="queued")
+    assert settle.settle_bot_chat_deliveries() == 1
+    stored = J.get_job(job["id"])
+    assert stored["last_status"] == "ok"
+    assert stored["last_delivery_queued"] is None
+    assert executions.get_execution(execution["id"])["delivery_outcome"] == "delivered"
 
 
 def test_tick_housekeeping_runs_the_settlement(tmp_path, monkeypatch):

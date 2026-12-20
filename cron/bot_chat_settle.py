@@ -169,21 +169,37 @@ def _settle_job(job: dict) -> bool:
     error = "; ".join(errors) or None
     outcome = "failed" if errors else "delivered"
 
+    from cron.executions import get_execution, live_inflight_execution, settle_delivery_outcome
     from hermes_constants import get_hermes_home
 
+    if live_inflight_execution(job_id) is not None:
+        # The run that booked these receipts is still finishing its own bookkeeping: clearing
+        # the booking now would let mark_job_run stamp delivery_queued from the in-memory job
+        # and strand the run with nothing booking its receipt. Wait for its terminal row.
+        return False
     execution_id = _matching_execution(get_hermes_home().resolve(), job_id, targets, homes)
-    if execution_id is not None:
-        from cron.executions import settle_delivery_outcome
-
-        settle_delivery_outcome(execution_id, outcome)
+    if execution_id is None:
+        # No terminal ledger row carries these exact receipts yet (the run's finish_execution
+        # has not run, or recovery has not closed its row): leave the booking for the next tick.
+        return False
+    settle_delivery_outcome(execution_id, outcome)
     if not _write_job_record(job_id, targets, error):
         return False
-    if execution_id is not None:
-        from cron.delivery_outcome import record_delivery_result
+    row = get_execution(execution_id) or {}
+    # A failed notice never produces another notice: an errored run's queued failure notice
+    # (diagnostic category) or a non-completed run records the failure without notifying.
+    for_failure = (
+        row.get("status") != "completed"
+        or any(receipt.get("notification_category") == "diagnostic"
+               for receipt in receipts.values())
+    )
+    uncertain = any(receipt.get("status") == "ambiguous" for receipt in receipts.values())
+    from cron.delivery_outcome import record_delivery_result
 
-        # A settled turn resolves the job's delivery incidents; a failed one opens/refreshes the
-        # lane incident and queues its notice now (no gateway drain owns this late outcome).
-        record_delivery_result(job, execution_id, error, direct=True)
+    # A settled turn resolves the job's delivery incidents; a failed one opens/refreshes the
+    # lane incident and queues its notice now (no gateway drain owns this late outcome).
+    record_delivery_result(job, execution_id, error, for_failure=for_failure,
+                           direct=True, uncertain=uncertain)
     logger.info("Job '%s': Bot Chat receipt settled -> %s (%s)",
                 job_id, "delivery_failed" if error else "ok", outcome)
     return True
