@@ -301,21 +301,41 @@ def _sandbox_api_call(label: str, method: str, path: str, *, json_body: dict | N
     return response
 
 
-def _tag_sandbox(sandbox: Any, tags: dict[str, str]) -> bool:
-    """PATCH the owning tags onto a freshly created sandbox; True when the API took them."""
+def _tag_sandbox(sandbox: Any, tags: dict[str, str], *, persistent: bool | None = None) -> bool:
+    """PATCH the owning tags — and the persistence pin — onto a freshly created sandbox.
+
+    ``persistent`` rides the same post-create ``PATCH v2/sandboxes/{name}`` as the tags, before any
+    command runs. The 0.7.2 SDK's ``Sandbox.create`` has no such keyword and its ``POST /v1/sandboxes``
+    carries no field for it, so a box would otherwise run on the platform default — which was
+    ``persistent=True`` in October 2026: every stop (and every TTL kill) then left an automatic
+    ~0.87 GB snapshot for 30 days against the project's single snapshot quota (19 leftovers /
+    16.58 GB → HTTP 402 "Snapshots Storage limit exceeded" on 2026-10-29, every sandbox profile
+    blocked for a day). Pinning ``False`` for an ephemeral Hermes filesystem ("dies with its
+    session") makes a stop leave no snapshot; a persistent one is pinned ``True`` so its snapshot
+    survives to be restored. True when the API took the PATCH.
+    """
     name = getattr(getattr(sandbox, "sandbox", None), "id", None) or getattr(sandbox, "name", None)
     if not name:
         logger.warning("Vercel: cannot tag a sandbox with no id")
         return False
+    body: dict[str, Any] = {"tags": tags}
+    if persistent is not None:
+        body["persistent"] = bool(persistent)
     try:
-        _sandbox_api_call("tag sandbox", "PATCH", f"/v2/sandboxes/{name}", json_body={"tags": tags})
+        _sandbox_api_call("tag sandbox", "PATCH", f"/v2/sandboxes/{name}", json_body=body)
     except Exception as exc:
         # A create that cannot be attributed is still a working sandbox: warn loudly with the name
         # so the sweeper's untagged bucket stays explicable, but never fail the turn over it.
         logger.warning("Vercel: sandbox %s was created WITHOUT tags %s (the sweeper will see it as "
                        "untagged): %s", name, tags, exc)
+        if persistent is not None:
+            # Named separately from the tag failure: the pin rode the same PATCH, so it did not
+            # land either and the box is back on the platform default, which can snapshot on stop.
+            logger.warning("Vercel: sandbox %s was NOT pinned persistent=%s (its stops may leave a "
+                           "snapshot under the platform default): %s", name, bool(persistent), exc)
         return False
-    logger.info("Vercel: sandbox %s tagged %s", name, tags)
+    logger.info("Vercel: sandbox %s tagged %s%s", name, tags,
+                "" if persistent is None else f" persistent={bool(persistent)}")
     return True
 
 
@@ -474,9 +494,10 @@ class VercelSandboxEnvironment(BaseEnvironment):
         self._sandbox = self._create_sandbox()
         self._sandbox_expires_at = created_at + self._sandbox_timeout_seconds
         self._extend_failed_until = 0.0
-        # Tagged before anything else can fail: every exit path from here on (a bad cwd probe, a
-        # sync error, a crash) leaves a box the sweeper can attribute instead of an anonymous one.
-        _tag_sandbox(self._sandbox, _owner_tags(self._task_id))
+        # Tagged and pinned before anything else can fail: every exit path from here on (a bad cwd
+        # probe, a sync error, a crash) leaves a box the sweeper can attribute instead of an
+        # anonymous one, and (ephemeral) one whose stop leaves no snapshot behind.
+        _tag_sandbox(self._sandbox, _owner_tags(self._task_id), persistent=self._persistent)
         self._wait_for_running()
         cwd = self._require_sandbox().sandbox.cwd
         self._workspace_root = cwd if cwd.startswith("/") else DEFAULT_VERCEL_CWD

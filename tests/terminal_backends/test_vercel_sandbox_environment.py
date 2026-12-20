@@ -845,6 +845,67 @@ class TestOwnerTags:
         assert env._sandbox is not None
 
 
+class TestPersistentPin:
+    """Every create pins the persistence flag on the same post-create ``PATCH v2/sandboxes/{name}``
+    as the owner tags: the 0.7.2 SDK has no ``persistent`` kwarg on ``Sandbox.create``, so relying
+    on the platform default let an ephemeral box leave an automatic snapshot on every stop (19
+    leftovers / 16.58 GB → HTTP 402 snapshot-quota incident on 2026-10-29)."""
+
+    @pytest.mark.parametrize(("persistent_filesystem", "expected"), [(False, False), (True, True)])
+    def test_create_pins_persistent_in_the_tag_patch(
+        self, make_env, vercel_module, vercel_sdk, monkeypatch, tmp_path,
+        persistent_filesystem, expected,
+    ):
+        calls = []
+
+        def fake_api_call(label, method, path, *, json_body=None):
+            calls.append((label, method, path, json_body))
+            return _FakeHttpResponse()
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        monkeypatch.setattr(vercel_module, "_sandbox_api_call", fake_api_call)
+
+        make_env(task_id="t_ab9a3e80", persistent_filesystem=persistent_filesystem)
+
+        patches = [c for c in calls if c[1] == "PATCH" and c[2] == "/v2/sandboxes/sb-123"]
+        assert len(patches) == 1  # one PATCH: the pin rides the tag call, no extra latency
+        body = patches[0][3]
+        assert body["persistent"] is expected
+        assert isinstance(body["persistent"], bool)
+        assert body["tags"]["hermes_task"] == "t_ab9a3e80"
+
+    def test_a_failed_patch_warns_about_the_missing_pin_distinctly_from_the_tags(
+        self, make_env, vercel_module, monkeypatch, tmp_path, caplog
+    ):
+        def failing_api_call(label, method, path, *, json_body=None):
+            raise RuntimeError("tag API down")
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        monkeypatch.setattr(vercel_module, "_sandbox_api_call", failing_api_call)
+
+        with caplog.at_level("WARNING", logger="terminal_backends.vercel_sandbox"):
+            env = make_env(task_id="t_ab9a3e80", persistent_filesystem=False)
+
+        assert env._sandbox is not None  # best-effort: a failed pin never fails the turn
+        warnings = [record.getMessage() for record in caplog.records]
+        assert any("WITHOUT tags" in message for message in warnings)
+        assert any("NOT pinned persistent=False" in message for message in warnings)
+
+    def test_direct_tag_call_without_a_pin_keeps_the_old_body(self, vercel_module, monkeypatch):
+        calls = []
+
+        def fake_api_call(label, method, path, *, json_body=None):
+            calls.append((label, method, path, json_body))
+            return _FakeHttpResponse()
+
+        monkeypatch.setattr(vercel_module, "_sandbox_api_call", fake_api_call)
+        sandbox = SimpleNamespace(sandbox=SimpleNamespace(id="sb-direct"))
+
+        assert vercel_module._tag_sandbox(sandbox, {"hermes": "sandbox"}) is True
+        assert calls == [("tag sandbox", "PATCH", "/v2/sandboxes/sb-direct",
+                          {"tags": {"hermes": "sandbox"}})]
+
+
 class TestRetireAtTeardown:
     """A worker retires its own sandbox at the end of its turn: cleanup stops AND destroys it."""
 
