@@ -8,6 +8,7 @@ under ``HERMES_HOME`` and new sandboxes are restored from them on task reuse.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import math
 import os
@@ -35,6 +36,9 @@ if TYPE_CHECKING:
     from vercel.sandbox.sync import SandboxStatus, SyncSandbox, SyncSnapshot
 
 DEFAULT_VERCEL_CWD = "/vercel/sandbox"
+# Vercel's v2 sandbox tag-value limit, measured live 2026-12-20: 70- and 80-char
+# values round-trip intact; >256 answers HTTP 400 "should NOT be longer than 256 characters".
+_TAG_VALUE_MAX_LEN = 256
 _DEFAULT_CONTAINER_DISK_MB = 51200
 _CREATE_RETRY_ATTEMPTS = 3
 _TRANSIENT_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -317,7 +321,7 @@ class VercelSandboxEnvironment(BaseEnvironment):
             # Attribution for the sweeper: a stopped box that outlives its run is otherwise an
             # anonymous colour-animal name, and "which lane leaks" could only be guessed from
             # timestamps. The profile id is the lane.
-            "tags": self._sandbox_tags(),
+            "tags": self._owner_tags(self._task_id),
             "resources": SandboxResources(vcpus=vcpus, memory=memory_mb) if vcpus is not None else None}
         if self._snapshot_expiration is not None:
             self._create_kwargs["snapshot_expiration"] = self._snapshot_expiration
@@ -427,22 +431,41 @@ class VercelSandboxEnvironment(BaseEnvironment):
             sandbox.stop()
 
     @staticmethod
-    def _sandbox_tags() -> dict[str, str]:
-        """Tags sent at creation: the profile id says which lane owns the box, and the
-        session id lets the sweeper ask the board whether that run is still alive.
+    def _owner_tags(task_id: str) -> dict[str, str]:
+        """Tags sent at creation: which lane owns the box, which card, and the session run handle.
 
-        A box orphaned by a crashed or killed turn cannot be told from a working one by
-        its age, so the sweeper needs an owner handle. The Hermes session id is that
-        handle: the board records it on the run's ``owner_admitted`` event, so
-        ``task_runs.status`` + ``last_heartbeat_at`` decide liveness without guessing.
+        The host sweeper keys on these (``profiles/mumu/scripts/vercel_sandbox_sweeper.py``):
+        ``hermes_profile`` names the owning lane, ``hermes_task`` the kanban card, and
+        ``hermes_session`` the board session whose run row decides whether the box still has a
+        driver. A box orphaned by a crashed or killed turn cannot be told from a working one by
+        its age, so the sweeper needs an owner handle: the board records the session id on the
+        run's ``owner_admitted`` event, so ``task_runs.status`` + ``last_heartbeat_at`` +
+        ``tasks.claim_expires`` decide liveness without guessing.
+
+        ``hermes_session`` is the FULL session id (70 chars: ``local-`` + 64 hex). Vercel accepts
+        tag values up to 256 characters (measured live 2026-12-20: 70- and 80-char values
+        round-trip intact through create and ``PATCH /v2/sandboxes/{name}``; a 500-char value is
+        refused with HTTP 400 "should NOT be longer than 256 characters"). A value longer than
+        that is NEVER silently cut: it becomes the deterministic derived key
+        ``h`` + sha256(value)[:32], which the sweeper computes the same way. Values are
+        sanitised to ``[A-Za-z0-9-_.:]`` because Vercel rejects an illegal tag value and that
+        would fail the create, turning attribution into an outage. The card id is
+        ``HERMES_KANBAN_TASK``, not ``task_id``: the terminal env is cached under a resolved key
+        (``session:<route>``, ``default``), which is not the card the box works for.
         """
-        tags = {"hermes": "sandbox"}
-        profile = profile_name_for_home(get_hermes_home())
-        if profile:
-            tags["hermes_profile"] = profile
+        profile = profile_name_for_home(get_hermes_home()) or ""
         session = (os.environ.get("HERMES_SESSION_ID") or "").strip()
-        if session:
-            tags["hermes_session"] = session
+        card = (os.environ.get("HERMES_KANBAN_TASK") or "").strip() or str(task_id or "").strip()
+        if card == "default":
+            card = ""
+        tags = {"hermes": "sandbox"}
+        for key, value in (("hermes_profile", profile), ("hermes_task", card), ("hermes_session", session)):
+            value = "".join(ch for ch in value if ch.isalnum() or ch in "-_.:").strip("-_.:")
+            if not value:
+                continue
+            if len(value) > _TAG_VALUE_MAX_LEN:
+                value = "h" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
+            tags[key] = value
         return tags
 
     def _retire_sandbox(self, sandbox: SyncSandbox | None, *, adopt_snapshot: bool = False) -> None:

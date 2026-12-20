@@ -867,11 +867,13 @@ class TestSnapshotPersistence:
     def test_create_sends_the_lane_tag(self, make_env, vercel_sdk, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "ms-worker"))
         monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
 
         make_env()
 
         assert vercel_sdk.create_kwargs[-1]["tags"] == {"hermes": "sandbox",
-                                                       "hermes_profile": "ms-worker"}
+                                                       "hermes_profile": "ms-worker",
+                                                       "hermes_task": "task-123"}
 
     def test_create_tags_the_session_so_the_sweeper_can_check_the_run(
         self, make_env, vercel_sdk, monkeypatch, tmp_path
@@ -880,20 +882,68 @@ class TestSnapshotPersistence:
         session, and the board maps that session to the run's liveness."""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "ms-worker"))
         monkeypatch.setenv("HERMES_SESSION_ID", "local-abc123")
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
 
         make_env()
 
         assert vercel_sdk.create_kwargs[-1]["tags"] == {"hermes": "sandbox",
                                                        "hermes_profile": "ms-worker",
+                                                       "hermes_task": "task-123",
                                                        "hermes_session": "local-abc123"}
 
     def test_blank_session_id_adds_no_tag(self, make_env, vercel_sdk, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "ms-worker"))
         monkeypatch.setenv("HERMES_SESSION_ID", "   ")
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
 
         make_env()
 
         assert "hermes_session" not in vercel_sdk.create_kwargs[-1]["tags"]
+
+    def test_owner_tags_keep_a_70_char_session_id_untruncated(self, make_env, vercel_sdk, monkeypatch, tmp_path):
+        """The sweeper matches on the FULL session id (70 chars: local- + 64 hex); a silent
+        60-char cut made every owner-liveness lookup miss (measured live 2026-12-20)."""
+        session = "local-" + "a" * 64
+        assert len(session) == 70
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "ms-worker"))
+        monkeypatch.setenv("HERMES_SESSION_ID", session)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_cardreap")
+
+        make_env()
+
+        assert vercel_sdk.create_kwargs[-1]["tags"] == {
+            "hermes": "sandbox",
+            "hermes_profile": "ms-worker",
+            "hermes_task": "t_cardreap",
+            "hermes_session": session,
+        }
+
+    def test_owner_tags_sanitise_and_never_cut_an_over_limit_value(
+        self, vercel_module, monkeypatch, tmp_path
+    ):
+        """Values are sanitised, and a value past Vercel's 256-char tag limit becomes the
+        deterministic derived key h+sha256[:32] instead of a silent prefix cut."""
+        import hashlib
+
+        long_session = "local-" + "b" * 300
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "ms-worker"))
+        monkeypatch.setenv("HERMES_SESSION_ID", long_session)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t card/with spaces!")
+
+        tags = vercel_module.VercelSandboxEnvironment._owner_tags("default")
+
+        assert tags["hermes_session"] == "h" + hashlib.sha256(long_session.encode()).hexdigest()[:32]
+        assert len(tags["hermes_session"]) == 33
+        assert tags["hermes_task"] == "tcardwithspaces"
+
+    def test_owner_tags_default_task_id_is_omitted(self, vercel_module, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "ms-worker"))
+        monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+
+        tags = vercel_module.VercelSandboxEnvironment._owner_tags("default")
+
+        assert "hermes_task" not in tags
 
     def test_persistent_cleanup_without_task_id_stops_without_snapshot(
         self, make_env, vercel_module, vercel_sdk, monkeypatch, tmp_path
