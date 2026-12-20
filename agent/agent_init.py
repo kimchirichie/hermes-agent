@@ -181,6 +181,22 @@ def _custom_provider_model_matches(agent_model: str, entry: dict[str, Any]) -> b
     return (not provider_model and not catalog) or provider_model == agent_model_norm
 
 
+def _custom_provider_model_extra_body(
+    model: str, entry: dict[str, Any]
+) -> Optional[dict[str, Any]]:
+    """Return per-model ``models.<model>.extra_body`` from a custom provider entry, if present."""
+    models = entry.get("models")
+    if not isinstance(models, dict) or not model:
+        return None
+    target = str(model).strip().lower()
+    for mkey, mcfg in models.items():
+        if str(mkey).strip().lower() == target and isinstance(mcfg, dict):
+            eb = mcfg.get("extra_body")
+            if isinstance(eb, dict) and eb:
+                return dict(eb)
+    return None
+
+
 def _custom_provider_extra_body_for_agent(
     *, provider: str, model: str, base_url: str, custom_providers: list[dict[str, Any]]
 ) -> Optional[dict[str, Any]]:
@@ -204,14 +220,19 @@ def _custom_provider_extra_body_for_agent(
             continue
         if _normalized_custom_base_url(entry.get("base_url")) != target_url:
             continue
-        extra_body = entry.get("extra_body")
-        if not isinstance(extra_body, dict) or not extra_body:
+        raw_entry_eb = entry.get("extra_body")
+        entry_eb = dict(raw_entry_eb) if isinstance(raw_entry_eb, dict) and raw_entry_eb else {}
+        model_eb = _custom_provider_model_extra_body(model, entry) or {}
+        merged = {**entry_eb, **model_eb}
+        if not merged:
             continue
+        if model_eb:
+            return merged
         if str(entry.get("model", "") or "").strip():
             if _custom_provider_model_matches(model, entry):
-                return dict(extra_body)
+                return merged
         elif fallback is None:
-            fallback = dict(extra_body)
+            fallback = merged
     return fallback
 
 

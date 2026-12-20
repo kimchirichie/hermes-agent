@@ -210,6 +210,17 @@ def run_tool_round(
                     agent.stream_delta_callback(None)
         return _verdict("break")
 
+    from agent.kanban_thinking_guard import maybe_halt_runaway_thinking
+    _thinking_halt = maybe_halt_runaway_thinking(agent, messages, api_call_count=api_call_count)
+    if _thinking_halt is not None:
+        _turn_exit_reason = "kanban_thinking_guard_halt"
+        final_response = _thinking_halt
+        agent._emit_diagnostic_status("⚠️ Kanban runaway-thinking guard parked card")
+        append_message(messages, {"role": "assistant", "content": final_response})
+        if final_response:
+            agent._safe_print(f"\n{final_response}\n")
+        return _verdict("break")
+
     # Reset per-turn retry counters so one truncation can't poison the turn.
     truncated_tool_call_retries = 0
     # Defer the paragraph break: _fire_stream_delta() prepends one "\n\n" when real

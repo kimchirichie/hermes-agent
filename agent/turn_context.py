@@ -824,6 +824,9 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     ("_harness_metrics_turn", None),
     ("_iteration_budget_warning_injected", False),
     ("_run_budget_wrapup_injected", False), ("_verification_stop_nudges", 0),
+    ("_kanban_thinking_warn_injected", False), ("_kanban_thinking_warn_round", 0),
+    ("_kanban_thinking_tool_rounds", 0), ("_kanban_thinking_truncations", 0),
+    ("_kanban_thinking_guard_halted", False),
     ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0),
     ("_finite_completion_rounds", 0), ("_finite_completion_timed_out", False), ("_finite_completion_deadline", None),
 )

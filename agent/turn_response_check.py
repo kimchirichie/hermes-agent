@@ -241,6 +241,19 @@ def check_api_response(
         return _verdict("break")
 
     if finish_reason == "length":
+        from agent.kanban_thinking_guard import maybe_halt_on_truncations, record_turn_truncation
+        record_turn_truncation(agent, finish_reason)
+        _trunc_halt = maybe_halt_on_truncations(agent, messages, api_call_count=api_call_count)
+        if _trunc_halt is not None:
+            from agent.message_metadata import append_message
+            append_message(messages, {"role": "assistant", "content": _trunc_halt})
+            return _verdict("return", {
+                "final_response": _trunc_halt,
+                "messages": messages,
+                "completed": True,
+                "api_calls": api_call_count,
+                "thinking_guard_halted": True,
+            })
         _tv = recover_from_truncation(
             agent, response, finish_reason, _retry, messages=messages,
             conversation_history=conversation_history, api_kwargs=api_kwargs,
