@@ -53,6 +53,7 @@ _BOX_ALPHA = {
     "name": "sbx_alpha",
     "status": "running",
     "createdAt": 1797797541492,
+    "statusUpdatedAt": 1797797550000,
     "persistent": False,
     "vcpus": 2,
     "timeout": 2700000,
@@ -97,6 +98,8 @@ class TestVercelListInstances:
                 persistent=False,
                 vcpus=2,
                 timeout_ms=2700000,
+                status_updated_at_ms=1797797550000,
+                current_session_id="sbx_alpha",
             )
         ]
         assert len(wire.requests) == 1
@@ -128,6 +131,9 @@ class TestVercelListInstances:
         assert instances[1].tags == {}
         assert instances[1].persistent is True
         assert instances[1].vcpus == 1
+        assert instances[1].timeout_ms == 300000
+        assert instances[1].status_updated_at_ms is None
+        assert instances[1].current_session_id is None
         assert len(wire.requests) == 2
         assert "cursor" not in _params(wire.requests[0])
         assert _params(wire.requests[1])["cursor"] == "cur-2"
@@ -194,6 +200,7 @@ class TestVercelSnapshots:
             "createdAt": 1797000000000,
             "sizeBytes": 800000000,
             "expiresAt": 1797600000000,
+            "sourceSessionId": "sbx_alpha",
         }
 
         def handler(request):
@@ -209,6 +216,7 @@ class TestVercelSnapshots:
                 created_at_ms=1797000000000,
                 size_bytes=800000000,
                 expires_at_ms=1797600000000,
+                source_session_id="sbx_alpha",
             )
         ]
         request = wire.requests[0]

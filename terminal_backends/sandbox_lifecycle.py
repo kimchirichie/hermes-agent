@@ -100,9 +100,11 @@ class SandboxInstance:
     tags: dict[str, str] = field(default_factory=dict)
     persistent: bool = False
     vcpus: int | None = None
-    # Optional backend detail: the sandbox's own lifetime cap in ms where the backend has one
-    # (Vercel's ``timeout``), so a read-only watch can flag a box running past its budget.
+    # Optional backend details a host reaper/watch reads where the backend exposes them; None when
+    # it has no such knob (Vercel's ``timeout``, ``statusUpdatedAt`` and ``currentSessionId``).
     timeout_ms: int | None = None
+    status_updated_at_ms: int | None = None
+    current_session_id: str | None = None
 
 
 @dataclass
@@ -113,8 +115,9 @@ class SandboxSnapshot:
     status: str
     created_at_ms: int
     size_bytes: int = 0
-    # Optional backend detail: when the snapshot expires (ms), for read-only rendering.
+    # Optional backend details (Vercel's ``expiresAt`` and ``sourceSessionId``).
     expires_at_ms: int | None = None
+    source_session_id: str | None = None
 
 
 class SandboxLifecycleProvider(abc.ABC):
@@ -254,6 +257,12 @@ def _profile_credentials() -> tuple[str, str, str]:
 
 def _instance_from_api(raw: Mapping[str, Any]) -> SandboxInstance:
     tags = raw.get("tags")
+
+    def _int(key: str) -> int | None:
+        value = raw.get(key)
+        return value if isinstance(value, int) else None
+
+    session = raw.get("currentSessionId")
     return SandboxInstance(
         name=str(raw.get("name") or raw.get("id") or ""),
         status=str(raw.get("status") or ""),
@@ -262,12 +271,15 @@ def _instance_from_api(raw: Mapping[str, Any]) -> SandboxInstance:
         if isinstance(tags, Mapping)
         else {},
         persistent=bool(raw.get("persistent")),
-        vcpus=raw["vcpus"] if isinstance(raw.get("vcpus"), int) else None,
-        timeout_ms=raw["timeout"] if isinstance(raw.get("timeout"), int) else None,
+        vcpus=_int("vcpus"),
+        timeout_ms=_int("timeout"),
+        status_updated_at_ms=_int("statusUpdatedAt"),
+        current_session_id=session if isinstance(session, str) and session else None,
     )
 
 
 def _snapshot_from_api(raw: Mapping[str, Any]) -> SandboxSnapshot:
+    source = raw.get("sourceSessionId")
     return SandboxSnapshot(
         id=str(raw.get("id") or ""),
         status=str(raw.get("status") or ""),
@@ -276,6 +288,7 @@ def _snapshot_from_api(raw: Mapping[str, Any]) -> SandboxSnapshot:
         expires_at_ms=raw["expiresAt"]
         if isinstance(raw.get("expiresAt"), int)
         else None,
+        source_session_id=source if isinstance(source, str) and source else None,
     )
 
 
