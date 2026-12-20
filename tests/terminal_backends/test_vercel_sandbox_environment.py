@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import io
 import re
@@ -757,7 +758,53 @@ class TestOwnerTags:
 
         assert tags["hermes_task"] == "cardwithspaces"
         assert " " not in tags["hermes_session"] and '"' not in tags["hermes_session"]
-        assert len(tags["hermes_session"]) <= 60
+        assert len(tags["hermes_session"]) <= 256
+
+    def test_owner_tags_keep_a_70_char_session_id_untruncated(self, vercel_module, monkeypatch, tmp_path):
+        """The sweeper matches on the FULL session id (70 chars: local- + 64 hex); a silent
+        60-char cut made every owner-liveness lookup miss (measured live 2026-12-20)."""
+        session = "local-" + "a" * 64
+        assert len(session) == 70
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "ms-worker"))
+        monkeypatch.setenv("HERMES_SESSION_ID", session)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_cardreap")
+
+        tags = vercel_module._owner_tags("default")
+
+        assert tags == {
+            "hermes": "sandbox",
+            "hermes_profile": "ms-worker",
+            "hermes_task": "t_cardreap",
+            "hermes_session": session,
+        }
+
+    def test_owner_tags_sanitise_and_never_cut_an_over_limit_value(self, vercel_module, monkeypatch, tmp_path):
+        """A value past Vercel's 256-char tag limit becomes the deterministic derived key
+        h+sha256[:32] instead of a silent prefix cut."""
+        long_session = "local-" + "b" * 300
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "ms-worker"))
+        monkeypatch.setenv("HERMES_SESSION_ID", long_session)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t card/with spaces!")
+
+        tags = vercel_module._owner_tags("default")
+
+        assert tags["hermes_session"] == "h" + hashlib.sha256(long_session.encode()).hexdigest()[:32]
+        assert len(tags["hermes_session"]) == 33
+        assert tags["hermes_task"] == "tcardwithspaces"
+
+    def test_owner_tags_drop_non_ascii_characters(self, vercel_module, monkeypatch, tmp_path):
+        """str.isalnum() accepts Unicode letters, so the sanitiser must be ASCII-only:
+        the tag charset is [A-Za-z0-9-_.:], and a non-ASCII tag Vercel rejects would fail the create."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "wörker"))
+        monkeypatch.setenv("HERMES_SESSION_ID", "local-éàü123")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_café_任务")
+
+        tags = vercel_module._owner_tags("default")
+
+        assert tags["hermes_profile"] == "wrker"
+        assert tags["hermes_session"] == "local-123"
+        assert tags["hermes_task"] == "t_caf"
+        assert all(ch.isascii() for value in tags.values() for ch in value)
 
     def test_creation_tags_the_sandbox_before_it_is_used(
         self, make_env, vercel_module, vercel_sdk, monkeypatch, tmp_path
@@ -796,6 +843,67 @@ class TestOwnerTags:
 
         env = make_env(task_id="t_ab9a3e80")  # must not raise
         assert env._sandbox is not None
+
+
+class TestPersistentPin:
+    """Every create pins the persistence flag on the same post-create ``PATCH v2/sandboxes/{name}``
+    as the owner tags: the 0.7.2 SDK has no ``persistent`` kwarg on ``Sandbox.create``, so relying
+    on the platform default let an ephemeral box leave an automatic snapshot on every stop (19
+    leftovers / 16.58 GB → HTTP 402 snapshot-quota incident on 2026-10-29)."""
+
+    @pytest.mark.parametrize(("persistent_filesystem", "expected"), [(False, False), (True, True)])
+    def test_create_pins_persistent_in_the_tag_patch(
+        self, make_env, vercel_module, vercel_sdk, monkeypatch, tmp_path,
+        persistent_filesystem, expected,
+    ):
+        calls = []
+
+        def fake_api_call(label, method, path, *, json_body=None):
+            calls.append((label, method, path, json_body))
+            return _FakeHttpResponse()
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        monkeypatch.setattr(vercel_module, "_sandbox_api_call", fake_api_call)
+
+        make_env(task_id="t_ab9a3e80", persistent_filesystem=persistent_filesystem)
+
+        patches = [c for c in calls if c[1] == "PATCH" and c[2] == "/v2/sandboxes/sb-123"]
+        assert len(patches) == 1  # one PATCH: the pin rides the tag call, no extra latency
+        body = patches[0][3]
+        assert body["persistent"] is expected
+        assert isinstance(body["persistent"], bool)
+        assert body["tags"]["hermes_task"] == "t_ab9a3e80"
+
+    def test_a_failed_patch_warns_about_the_missing_pin_distinctly_from_the_tags(
+        self, make_env, vercel_module, monkeypatch, tmp_path, caplog
+    ):
+        def failing_api_call(label, method, path, *, json_body=None):
+            raise RuntimeError("tag API down")
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        monkeypatch.setattr(vercel_module, "_sandbox_api_call", failing_api_call)
+
+        with caplog.at_level("WARNING", logger="terminal_backends.vercel_sandbox"):
+            env = make_env(task_id="t_ab9a3e80", persistent_filesystem=False)
+
+        assert env._sandbox is not None  # best-effort: a failed pin never fails the turn
+        warnings = [record.getMessage() for record in caplog.records]
+        assert any("WITHOUT tags" in message for message in warnings)
+        assert any("NOT pinned persistent=False" in message for message in warnings)
+
+    def test_direct_tag_call_without_a_pin_keeps_the_old_body(self, vercel_module, monkeypatch):
+        calls = []
+
+        def fake_api_call(label, method, path, *, json_body=None):
+            calls.append((label, method, path, json_body))
+            return _FakeHttpResponse()
+
+        monkeypatch.setattr(vercel_module, "_sandbox_api_call", fake_api_call)
+        sandbox = SimpleNamespace(sandbox=SimpleNamespace(id="sb-direct"))
+
+        assert vercel_module._tag_sandbox(sandbox, {"hermes": "sandbox"}) is True
+        assert calls == [("tag sandbox", "PATCH", "/v2/sandboxes/sb-direct",
+                          {"tags": {"hermes": "sandbox"}})]
 
 
 class TestRetireAtTeardown:
