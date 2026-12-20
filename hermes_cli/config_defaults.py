@@ -7,6 +7,7 @@ docs of config.yaml.
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
 from hermes_cli.config_defaults_restart import restart_defaults
+from hermes_cli.config_defaults_sandbox_lifecycle import sandbox_lifecycle_defaults
 from hermes_cli.config_defaults_wake_word import WAKE_WORD_DEFAULTS
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_schema import (
@@ -344,6 +345,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "daytona_image": DEFAULT_SANDBOX_IMAGE,
         "vercel_image": DEFAULT_VERCEL_IMAGE,  # vercel_sandbox backend only: a Vercel-managed or VCR image
         "vercel_runtime": "",  # deprecated by Vercel; a legacy runtime pin (node24 | node22 | python3.13) overrides vercel_image
+        # Sandbox lifecycle provider + per-backend settings (hermes_cli/config_defaults_sandbox_lifecycle.py).
+        **sandbox_lifecycle_defaults(),
         # Container limits (docker, modal, daytona, vercel_sandbox, container plugin backends; not local/ssh).
         "container_cpu": 1,
         "container_memory": 5120,       # MB (default 5GB)
