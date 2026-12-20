@@ -936,6 +936,20 @@ class TestSnapshotPersistence:
         assert len(tags["hermes_session"]) == 33
         assert tags["hermes_task"] == "tcardwithspaces"
 
+    def test_owner_tags_drop_non_ascii_characters(self, vercel_module, monkeypatch, tmp_path):
+        """str.isalnum() accepts Unicode letters, so the sanitiser must be ASCII-only:
+        the tag charset is [A-Za-z0-9-_.:], and a non-ASCII tag Vercel rejects would fail the create."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "wörker"))
+        monkeypatch.setenv("HERMES_SESSION_ID", "local-éàü123")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_café_任务")
+
+        tags = vercel_module.VercelSandboxEnvironment._owner_tags("default")
+
+        assert tags["hermes_profile"] == "wrker"
+        assert tags["hermes_session"] == "local-123"
+        assert tags["hermes_task"] == "t_caf"
+        assert all(ch.isascii() for value in tags.values() for ch in value)
+
     def test_owner_tags_default_task_id_is_omitted(self, vercel_module, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "ms-worker"))
         monkeypatch.delenv("HERMES_SESSION_ID", raising=False)

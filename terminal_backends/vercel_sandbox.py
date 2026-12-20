@@ -460,7 +460,9 @@ class VercelSandboxEnvironment(BaseEnvironment):
             card = ""
         tags = {"hermes": "sandbox"}
         for key, value in (("hermes_profile", profile), ("hermes_task", card), ("hermes_session", session)):
-            value = "".join(ch for ch in value if ch.isalnum() or ch in "-_.:").strip("-_.:")
+            value = "".join(
+                ch for ch in value if (ch.isascii() and ch.isalnum()) or ch in "-_.:"
+            ).strip("-_.:")
             if not value:
                 continue
             if len(value) > _TAG_VALUE_MAX_LEN:
