@@ -192,6 +192,11 @@ class DispatchResult:
     on multi-lane setups, NOT operator-actionable; tracked apart so health
     telemetry can tell "stuck" from "correctly idle"."""
     skipped_per_profile_capped: list[tuple[str, str, int]] = field(default_factory=list)
+    # Why a card landed in skipped_per_profile_capped, task_id -> one line. Three
+    # gates share that list (the profile's own cap, a group cap, no lane in the
+    # Spark group with room); printing them all as "per-profile cap" made a full
+    # Spark lane read like a broken profile cap.
+    deferred_cause: dict[str, str] = field(default_factory=dict)
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
@@ -712,8 +717,26 @@ def heartbeat_worker(
     return True
 
 
+# Safety ceiling when a task is created without an explicit ``max_runtime_seconds``.
+# Prevents uncapped worker cards (e.g. legacy NULL rows) from occupying a Spark lane
+# indefinitely (2026-12-19: two uncapped cards ran 18-32h straight). Set
+# HERMES_KANBAN_DEFAULT_MAX_RUNTIME_SECONDS=0 to disable the fallback.
+DEFAULT_MAX_RUNTIME_SECONDS = 21600
+
+
+def _default_max_runtime_seconds() -> int:
+    raw = os.environ.get("HERMES_KANBAN_DEFAULT_MAX_RUNTIME_SECONDS")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_RUNTIME_SECONDS
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        return DEFAULT_MAX_RUNTIME_SECONDS
+
+
 def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
-    """Terminate workers whose per-task ``max_runtime_seconds`` has elapsed.
+    """Terminate workers whose per-task ``max_runtime_seconds`` (or default 6h ceiling)
+    has elapsed.
 
     SIGTERM, short grace, then SIGKILL. Emits ``timed_out`` and restores the
     task's source phase so the next tick re-spawns the same kind of worker —
@@ -723,14 +746,16 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
     timed_out: list[str] = []
     now = int(time.time())
     host_prefix = _kb._host_prefix()
+    default_limit = _default_max_runtime_seconds()
 
+    cap_clause = "" if default_limit > 0 else "AND t.max_runtime_seconds IS NOT NULL "
     rows = conn.execute(
         "SELECT t.id, t.worker_pid, t.worker_started_at, "
         "       COALESCE(r.started_at, t.started_at) AS active_started_at, "
         "       t.max_runtime_seconds, t.claim_lock "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
-        "WHERE t.status = 'running' AND t.max_runtime_seconds IS NOT NULL "
+        f"WHERE t.status = 'running' {cap_clause}"
         "  AND COALESCE(r.started_at, t.started_at) IS NOT NULL "
         "  AND t.worker_pid IS NOT NULL"
     ).fetchall()
@@ -744,8 +769,9 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         # Runtime is per attempt: ``tasks.started_at`` records the FIRST start,
         # so retries must be measured from the active task_runs row.
         elapsed = now - (_kb._to_epoch(row["active_started_at"]) or now)  # unreadable clock: never kill
-        limit = int(row["max_runtime_seconds"])
-        if elapsed < limit:
+        raw_limit = row["max_runtime_seconds"]
+        limit = int(raw_limit) if raw_limit is not None else default_limit
+        if limit <= 0 or elapsed < limit:
             continue
 
         pid = int(row["worker_pid"])
@@ -2497,6 +2523,7 @@ def _dispatch_lane_task(
     if _at_profile_cap(assignee, per_profile_cap, per_profile_running):
         current = per_profile_running.get(assignee, 0)
         result.skipped_per_profile_capped.append((task_id, assignee, current))
+        result.deferred_cause[task_id] = f"{assignee} at its own running cap, {current} running"
         return False
     model_defaults: dict = {}
     for group in (groups or ()):
@@ -2510,6 +2537,7 @@ def _dispatch_lane_task(
             used = group_cards_running[gname]
         if used >= gcap:
             result.skipped_per_profile_capped.append((task_id, assignee, used))
+            result.deferred_cause[task_id] = f"group {gname} at max {gcap}, {used} running"
             return False
     stamp: Optional[tuple] = None
     for group in (groups or ()):
@@ -2527,6 +2555,13 @@ def _dispatch_lane_task(
             stamp = (group, routing, alias)
         if not ok:
             result.skipped_per_profile_capped.append((task_id, assignee, routing.views[stamped].cards if stamped else 0))
+            if stamped:
+                v = routing.views[stamped]
+                why = f"no room on {stamped}: {v.status}, limit {v.limit}, cards {v.cards}"
+            else:
+                why = "no lane in group " + group.name + " has room (" + ", ".join(
+                    f"{m} {v.status} {v.cards}/{v.limit}" for m, v in routing.views.items()) + ")"
+            result.deferred_cause[task_id] = why
             return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
