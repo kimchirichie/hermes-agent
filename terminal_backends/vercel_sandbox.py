@@ -8,6 +8,7 @@ under ``HERMES_HOME`` and new sandboxes are restored from them on task reuse.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import math
 import os
@@ -57,6 +58,9 @@ _VERCEL_API_BASE = "https://api.vercel.com"
 # `hermes_profile` names the owning lane, `hermes_task` the kanban card, `hermes_session` the
 # board session whose run decides liveness. All three are set at creation.
 _TAG_PROFILE, _TAG_TASK, _TAG_SESSION = "hermes_profile", "hermes_task", "hermes_session"
+# Vercel's v2 sandbox tag-value limit, measured live 2026-12-20: 70- and 80-char values round-trip
+# intact; >256 answers HTTP 400 "should NOT be longer than 256 characters".
+_TAG_VALUE_MAX_LEN = 256
 _TAG_RETRY_ATTEMPTS = 3
 
 
@@ -229,10 +233,16 @@ def _owner_tags(task_id: str) -> dict[str, str]:
     sweeper calls ``untagged (pre-fix sandbox)`` and can only be aged out — the attribution has to
     exist at create time, because a crashed turn never gets to add it later.
 
+    ``hermes_session`` is the FULL session id (70 chars: ``local-`` + 64 hex). Vercel accepts tag
+    values up to 256 characters (measured live 2026-12-20: a 500-char value is refused with HTTP 400
+    "should NOT be longer than 256 characters"). A value longer than that is NEVER silently cut: it
+    becomes the deterministic derived key ``h`` + sha256(value)[:32], which the sweeper computes the
+    same way. Values are sanitised to ``[A-Za-z0-9-_.:]`` (ASCII only: ``str.isalnum()`` alone
+    accepts Unicode letters, which Vercel would reject and fail the create) — Vercel rejects an
+    illegal tag value and that would fail the create, turning attribution into an outage.
+
     The card id is ``HERMES_KANBAN_TASK``, not ``task_id``: the terminal env is cached under a
-    resolved key (``session:<route>``, ``default``), which is not the card the box works for. Values
-    are bounded and sanitised — Vercel rejects an illegal tag value and that would fail the create,
-    turning attribution into an outage.
+    resolved key (``session:<route>``, ``default``), which is not the card the box works for.
     """
     profile = profile_name_for_home(get_hermes_home()) or ""
     session = (os.environ.get("HERMES_SESSION_ID") or "").strip()
@@ -241,9 +251,14 @@ def _owner_tags(task_id: str) -> dict[str, str]:
         card = ""
     tags = {"hermes": "sandbox"}
     for key, value in ((_TAG_PROFILE, profile), (_TAG_TASK, card), (_TAG_SESSION, session)):
-        value = "".join(ch for ch in value if ch.isalnum() or ch in "-_.:").strip("-_.")
-        if value:
-            tags[key] = value[:60]
+        value = "".join(
+            ch for ch in value if (ch.isascii() and ch.isalnum()) or ch in "-_.:"
+        ).strip("-_.:")
+        if not value:
+            continue
+        if len(value) > _TAG_VALUE_MAX_LEN:
+            value = "h" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
+        tags[key] = value
     return tags
 
 

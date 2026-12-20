@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import io
 import re
@@ -757,7 +758,53 @@ class TestOwnerTags:
 
         assert tags["hermes_task"] == "cardwithspaces"
         assert " " not in tags["hermes_session"] and '"' not in tags["hermes_session"]
-        assert len(tags["hermes_session"]) <= 60
+        assert len(tags["hermes_session"]) <= 256
+
+    def test_owner_tags_keep_a_70_char_session_id_untruncated(self, vercel_module, monkeypatch, tmp_path):
+        """The sweeper matches on the FULL session id (70 chars: local- + 64 hex); a silent
+        60-char cut made every owner-liveness lookup miss (measured live 2026-12-20)."""
+        session = "local-" + "a" * 64
+        assert len(session) == 70
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "ms-worker"))
+        monkeypatch.setenv("HERMES_SESSION_ID", session)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_cardreap")
+
+        tags = vercel_module._owner_tags("default")
+
+        assert tags == {
+            "hermes": "sandbox",
+            "hermes_profile": "ms-worker",
+            "hermes_task": "t_cardreap",
+            "hermes_session": session,
+        }
+
+    def test_owner_tags_sanitise_and_never_cut_an_over_limit_value(self, vercel_module, monkeypatch, tmp_path):
+        """A value past Vercel's 256-char tag limit becomes the deterministic derived key
+        h+sha256[:32] instead of a silent prefix cut."""
+        long_session = "local-" + "b" * 300
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "ms-worker"))
+        monkeypatch.setenv("HERMES_SESSION_ID", long_session)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t card/with spaces!")
+
+        tags = vercel_module._owner_tags("default")
+
+        assert tags["hermes_session"] == "h" + hashlib.sha256(long_session.encode()).hexdigest()[:32]
+        assert len(tags["hermes_session"]) == 33
+        assert tags["hermes_task"] == "tcardwithspaces"
+
+    def test_owner_tags_drop_non_ascii_characters(self, vercel_module, monkeypatch, tmp_path):
+        """str.isalnum() accepts Unicode letters, so the sanitiser must be ASCII-only:
+        the tag charset is [A-Za-z0-9-_.:], and a non-ASCII tag Vercel rejects would fail the create."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "wörker"))
+        monkeypatch.setenv("HERMES_SESSION_ID", "local-éàü123")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_café_任务")
+
+        tags = vercel_module._owner_tags("default")
+
+        assert tags["hermes_profile"] == "wrker"
+        assert tags["hermes_session"] == "local-123"
+        assert tags["hermes_task"] == "t_caf"
+        assert all(ch.isascii() for value in tags.values() for ch in value)
 
     def test_creation_tags_the_sandbox_before_it_is_used(
         self, make_env, vercel_module, vercel_sdk, monkeypatch, tmp_path
