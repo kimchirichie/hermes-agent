@@ -760,6 +760,10 @@ OIDC tokens are short-lived and should not be used as the documented deployment 
 
 **CPU and memory:** Vercel fixes memory at 2048 MB per vCPU, so `container_cpu` sizes the sandbox, rounded down to a count Vercel offers (1 or an even number, at most 32; at least 1), and `container_memory` applies only when `container_cpu` is `0`.
 
+### Sandbox lifecycle (host reaper)
+
+A host-side reaper or watch (not a model-facing tool) uses `terminal.sandbox_lifecycle` to pick the provider that lists and reclaims sandboxes and snapshots: `terminal.sandbox_lifecycle.provider` names it (`vercel` is the only implementation today), and that provider's settings live under its own key — `terminal.sandbox_lifecycle.vercel.api_base` (default `https://api.vercel.com`), `terminal.sandbox_lifecycle.vercel.timeout_seconds` (default `60`), and `terminal.sandbox_lifecycle.vercel.retries`, the total number of attempts (default `3`; `1` means one try, no retry). The `terminal.sandbox_lifecycle.docker.host`, `terminal.sandbox_lifecycle.docker.label_prefix` and `terminal.sandbox_lifecycle.docker.prune_stopped_after_seconds` keys are the accepted shape for a future local Docker container host and have no implementation yet. Switching providers is config-only; callers never name a backend.
+
 ### Singularity/Apptainer Backend
 
 Runs commands in a [Singularity/Apptainer](https://apptainer.org) container. Designed for HPC clusters and shared machines where Docker isn't available. It is the official [`singularity` plugin](https://github.com/NousResearch/hermes-official-plugins/tree/main/singularity) (formerly built into core; `hermes update` installs it for agents that already use it):
