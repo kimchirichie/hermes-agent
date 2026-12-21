@@ -67,7 +67,7 @@ def _receipt(home: Path, delivery_id: Any) -> Optional[dict]:
     try:
         return read_delivery_result(home, delivery_id)
     except Exception as exc:
-        logger.debug("Bot Chat receipt %s unreadable in %s: %s", delivery_id, home, exc)
+        logger.debug("Bot Chat receipt %s unreadable in %s: %s", delivery_id, home, exc, exc_info=True)
         return None
 
 
