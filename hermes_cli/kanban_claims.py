@@ -24,8 +24,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import subprocess
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 BUILD, REVIEW, SHIP = "build", "review", "ship"
@@ -86,6 +88,115 @@ _OVERLAP_OK_RE = re.compile(r"^\s*overlap(?:-ok)?\s*:\s*allowed\b", re.IGNORECAS
 
 def overlaps_allowed(body: Optional[str]) -> bool:
     return bool(body and _OVERLAP_OK_RE.search(str(body)))
+
+
+#: A card that maintains an EXISTING PR says which PR it owns, on its own labelled line:
+#: ``owning-pr: https://github.com/OWNER/REPO/pull/N`` (or ``owning-pr: OWNER/REPO#N``).
+#: This is the ONLY admission the claim guard grants: the named open PR, whose head branch is
+#: the card's claimed branch in the same repo, stops being a ``claimed`` hit. It never excuses
+#: a competing open card in the same lane, another open PR on that branch, or a mismatched
+#: PR/branch/repo, and it is not a switch: no declaration -> today's verdict unchanged.
+_OWNING_PR_URL_RE = re.compile(
+    r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
+_OWNING_PR_LINE_RE = re.compile(
+    r"^[ \t]*owning[-_ ]?pr[ \t]*:[ \t]*`?([^`\n]+?)`?[ \t]*$", re.IGNORECASE | re.MULTILINE)
+_OWNING_PR_SHORT_RE = re.compile(
+    r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$")
+
+
+@dataclass(frozen=True)
+class OwningPR:
+    """The one open PR a card explicitly declared it maintains: ``repo`` + ``number``."""
+
+    repo: str
+    number: int
+
+    def url(self) -> str:
+        return f"https://github.com/{self.repo}/pull/{self.number}"
+
+
+def owning_pr(body: Optional[str]) -> Optional[OwningPR]:
+    """The card's explicitly declared owning PR, or ``None``.
+
+    Reads ONLY labelled ``owning-pr:`` lines, so prose quoting another lane's PR URL never
+    becomes an admission. ``None`` on no declaration, an unparseable value, or CONFLICTING
+    declarations (fail closed: an ambiguous card gets no admission at all).
+    """
+    if not body:
+        return None
+    found: list[OwningPR] = []
+    for match in _OWNING_PR_LINE_RE.finditer(str(body)):
+        value = (match.group(1) or "").strip()
+        url = _OWNING_PR_URL_RE.search(value)
+        if url:
+            found.append(OwningPR(url.group(1), int(url.group(2))))
+            continue
+        short = _OWNING_PR_SHORT_RE.match(value)
+        if short:
+            found.append(OwningPR(short.group(1), int(short.group(2))))
+        # An unparseable value is ignored (behaves as if undeclared), never guessed.
+    unique = list(dict.fromkeys(found))
+    if len(unique) != 1:
+        return None
+    return unique[0]
+
+
+def _board_db_path(slug: str) -> Path:
+    """Physical DB path for a sibling board, independent of worker env pins.
+
+    ``kanban_db_path(board=slug)`` resolves to the dispatcher-injected ``HERMES_KANBAN_DB``
+    for dispatched workers, which is THIS board's file — using it for a sibling would read
+    the same DB back and hide every cross-board competitor.
+    """
+    from hermes_cli import kanban_db as _kb
+    slug = _kb._slug_or_default(slug)
+    if slug == _kb.DEFAULT_BOARD:
+        return _kb.kanban_home() / "kanban.db"
+    return _kb.boards_root() / slug / "kanban.db"
+
+
+def _other_board_claimants(
+    conn: Any, claims: Claims, task_id: Optional[str], role: str,
+    *, allow_file_overlap: bool = False,
+) -> list[Conflict]:
+    """Open cards of the same ``role`` on OTHER boards that hold this card's subject.
+
+    ``claim_check`` is a worker-scoped read of one board, but competing ownership can sit on
+    a sibling board (a second lane's card for the same branch). Reads sibling board DBs
+    read-only, best-effort; an unreadable board is skipped, never a crash.
+    """
+    if not claims:
+        return []
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_db_connect import _main_db_file
+    current = _main_db_file(conn)
+    current_path = str(Path(current).expanduser().resolve()) if current else None
+    hits: list[Conflict] = []
+    for meta in _kb.list_boards(include_archived=False):
+        slug = meta.get("slug") or _kb.DEFAULT_BOARD
+        path = _board_db_path(slug).expanduser()
+        if not path.exists():
+            continue
+        resolved = str(path.resolve())
+        if current_path is not None and resolved == current_path:
+            continue
+        try:
+            other = sqlite3.connect(resolved, timeout=3)
+        except sqlite3.Error:
+            continue
+        other.row_factory = sqlite3.Row
+        try:
+            hits.extend(find_conflicts(
+                other, claims, role, exclude=[task_id] if task_id else (),
+                allow_file_overlap=allow_file_overlap))
+        except sqlite3.Error:
+            continue
+        finally:
+            try:
+                other.close()
+            except sqlite3.Error:
+                pass
+    return hits
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -551,6 +662,7 @@ def claim_check(
         "github": None,
     }
     pr_hits: list[dict] = []
+    prs: Optional[list[dict]] = None
     if check_github and (claims.branches or claims.files):
         if not resolved:
             payload["github"] = {"checked": False, "note": "no repo on this card (add a github.com URL)"}
@@ -570,6 +682,39 @@ def claim_check(
     # that would refuse real work.
     branch_prs = [p for p in pr_hits if p.get("matched_by") == "branch"]
     file_prs = [p for p in pr_hits if p.get("matched_by") != "branch"]
+    # Owning-PR maintenance admission (narrow, explicit, fail-closed):
+    #   A card whose body carries ONE labelled ``owning-pr:`` declaration (an exact GitHub PR
+    #   URL or OWNER/REPO#N) may proceed past the branch claim of THAT PR when ALL of:
+    #     1. the declared repo equals the resolved repo for the card;
+    #     2. the declared PR is in GitHub's live open-PR list with a head branch equal to a
+    #        claimed branch (exact case-insensitive identity);
+    #     3. it is the ONLY open PR on that head branch (a second PR on the same branch is a
+    #        competing lane, not maintenance);
+    #     4. no open card in the same lane on THIS board or ANY sibling board holds the claim
+    #        (a competing active builder is never excused).
+    #   Absent a declaration, on any mismatch, or when GitHub was not consulted, today's
+    #   ``claimed`` verdict stands unchanged. There is no switch and no global disable.
+    admitted: Optional[dict] = None
+    owning = owning_pr(body)
+    if owning is not None and board_hits == [] and resolved and prs is not None:
+        if owning.repo.lower() == str(resolved).lower():
+            declared = [p for p in branch_prs if int(p.get("number") or 0) == owning.number]
+            others = [p for p in branch_prs if int(p.get("number") or 0) != owning.number]
+            if len(declared) == 1 and not others:
+                own_head = (declared[0].get("head") or "").lower()
+                if own_head and own_head in claims.branches:
+                    sibling_hits = _other_board_claimants(
+                        conn, claims, row["id"] if row is not None else None, role,
+                        allow_file_overlap=overlaps_allowed(body))
+                    if not sibling_hits:
+                        admitted = declared[0]
+                        branch_prs = [p for p in branch_prs if p is not declared[0]]
+    if admitted is not None and owning is not None:
+        payload["maintenance"] = {
+            "admitted_pr": {"number": admitted.get("number"), "url": admitted.get("url"),
+                            "head": admitted.get("head"), "repo": owning.repo},
+            "note": f"owning PR #{admitted.get('number')} admitted as maintenance of an existing PR",
+        }
     payload["verdict"] = "claimed" if (board_hits or branch_prs) else (
         "overlapping" if file_prs else "clear")
     if payload["verdict"] == "claimed":
@@ -582,6 +727,12 @@ def claim_check(
         payload["reason"] = ("open but on another branch — confirm it is not the same change: "
                              + "; ".join(bits))
     else:
-        payload["reason"] = "no open card or PR on " + (
-            claims.summary() if claims else "this subject (nothing to claim)")
+        if admitted is not None:
+            payload["reason"] = ("no competing open card or PR on " + claims.summary())
+        else:
+            payload["reason"] = "no open card or PR on " + (
+                claims.summary() if claims else "this subject (nothing to claim)")
+    if admitted is not None:
+        payload["reason"] = (f"maintenance of owning PR #{admitted.get('number')} "
+                             f"({admitted.get('url')}) admitted; " + payload["reason"])
     return payload

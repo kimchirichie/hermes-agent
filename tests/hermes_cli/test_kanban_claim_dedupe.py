@@ -257,6 +257,171 @@ def test_a_pr_on_the_same_head_branch_is_a_stop(kanban_home, monkeypatch):
     assert "PR #850" in payload["reason"]
 
 
+# --- owning-PR maintenance admission ---------------------------------------------------------
+
+OWNING_PR_URL = "https://github.com/Sin-Brothers-LLC/omni-pipeline/pull/1412"
+OWNING_BRANCH = "ms/delivered-checkin-po-on-delivery"
+
+
+def _owning_body(url: str = OWNING_PR_URL, branch: str = OWNING_BRANCH, extra: str = "") -> str:
+    return (f"owning-pr: {url}\nrepo: Sin-Brothers-LLC/omni-pipeline\nbranch: {branch}\n{extra}")
+
+
+def _pr(number: int, head: str = OWNING_BRANCH, url: str | None = None) -> dict:
+    return {"number": number, "headRefName": head, "title": "t", "files": [],
+            "url": url or f"https://github.com/Sin-Brothers-LLC/omni-pipeline/pull/{number}"}
+
+
+def _stub_prs(monkeypatch, prs: list[dict]) -> None:
+    monkeypatch.setattr(kc_claims.subprocess, "run",
+                        lambda *a, **k: SimpleNamespace(returncode=0, stdout=json.dumps(prs)))
+
+
+def test_owning_pr_parser_reads_only_the_labelled_line():
+    assert kc_claims.owning_pr(f"owning-pr: {OWNING_PR_URL}\n") == kc_claims.OwningPR(
+        "Sin-Brothers-LLC/omni-pipeline", 1412)
+    assert kc_claims.owning_pr("owning-pr: Sin-Brothers-LLC/omni-pipeline#1412\n") == \
+        kc_claims.OwningPR("Sin-Brothers-LLC/omni-pipeline", 1412)
+    # Prose quoting a PR URL is not a declaration.
+    assert kc_claims.owning_pr(f"Continue EXISTING PR {OWNING_PR_URL} only.\n") is None
+    # Conflicting declarations fail closed (no admission).
+    assert kc_claims.owning_pr(
+        "owning-pr: Sin-Brothers-LLC/omni-pipeline#1412\n"
+        "owning-pr: Sin-Brothers-LLC/omni-pipeline#1413\n") is None
+    assert kc_claims.owning_pr(None) is None
+
+
+def test_owning_pr_maintenance_is_admitted_for_the_declared_open_pr(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    assert payload["verdict"] == "clear"
+    assert payload["maintenance"]["admitted_pr"]["number"] == 1412
+    assert payload["maintenance"]["admitted_pr"]["repo"] == "Sin-Brothers-LLC/omni-pipeline"
+    assert "maintenance of owning PR #1412" in payload["reason"]
+
+
+def test_mismatched_pr_number_is_not_admitted(kanban_home, monkeypatch):
+    # Declared #1412 but the open PR on this branch is #1413.
+    _stub_prs(monkeypatch, [_pr(1413)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    assert payload["verdict"] == "claimed"
+    assert "maintenance" not in payload
+    assert "PR #1413" in payload["reason"]
+
+
+def test_mismatched_pr_head_branch_is_not_admitted(kanban_home, monkeypatch):
+    # The declared #1412 is open, but its head is not the branch this card claims; the claimed
+    # branch is held by a different PR, so the branch hit must still stop the card.
+    _stub_prs(monkeypatch, [_pr(1412, head="ms/some-other-branch"), _pr(1413)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    assert payload["verdict"] == "claimed"
+    assert "maintenance" not in payload
+
+
+def test_mismatched_repo_is_not_admitted(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(
+        title="Revise existing omni-pipeline PR #1412",
+        body=_owning_body(url="https://github.com/Other-Org/other-repo/pull/1412"),
+        assignee="ms-worker")
+    # The card's resolved repo (explicit here) is NOT the repo in the owning-pr URL.
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(
+            conn, task_id=mine, repo="Sin-Brothers-LLC/omni-pipeline")
+    assert payload["verdict"] == "claimed"
+    assert "maintenance" not in payload
+
+
+def test_second_pr_on_the_same_branch_is_not_admitted(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412), _pr(1413)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    assert payload["verdict"] == "claimed"
+    assert "maintenance" not in payload
+    assert "PR #1413" in payload["reason"]
+
+
+def test_competing_open_build_card_on_the_same_board_still_blocks(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    _create(title="Apply delivered checkin changes", body=f"branch: {OWNING_BRANCH}",
+            assignee="ms-worker")
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    assert payload["verdict"] == "claimed"
+    assert "maintenance" not in payload
+    assert payload["board"]
+
+
+def test_cross_board_competing_build_card_still_blocks(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    kb.create_board("sibling")
+    with kbc.connect_closing(board="sibling") as conn:
+        kb.create_task(conn, title="Apply delivered checkin changes",
+                       body=f"branch: {OWNING_BRANCH}", assignee="ms-worker")
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    assert payload["verdict"] == "claimed"
+    assert "maintenance" not in payload
+    assert payload["board"] == []  # the competing card lives on the sibling board
+
+
+def test_owning_pr_without_a_declaration_keeps_today_verdict(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412",
+                   body=f"branch: {OWNING_BRANCH}\nrepo: Sin-Brothers-LLC/omni-pipeline",
+                   assignee="ms-worker")
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    assert payload["verdict"] == "claimed"
+    assert "maintenance" not in payload
+
+
+def test_owning_pr_needs_github_consultation_to_admit(kanban_home, monkeypatch):
+    # check_github=False must never admit (no live identity proof): no ``maintenance`` record.
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine, check_github=False)
+    assert "maintenance" not in payload
+    assert payload["github"] is None
+    # gh missing / unreachable also fails closed: no admission record.
+    monkeypatch.setattr(kc_claims.subprocess, "run",
+                        lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("gh")))
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    assert "maintenance" not in payload
+    assert payload["github"]["checked"] is False
+
+
+def test_conflicting_owning_pr_declarations_fail_closed(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(
+        title="Revise existing omni-pipeline PR #1412",
+        body=f"owning-pr: {OWNING_PR_URL}\nowning-pr: Sin-Brothers-LLC/omni-pipeline#1413\n"
+             f"branch: {OWNING_BRANCH}\n",
+        assignee="ms-worker")
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    assert payload["verdict"] == "claimed"
+    assert "maintenance" not in payload
+
+
 def test_open_prs_and_pr_conflicts_read_the_github_shape(monkeypatch):
     prs = [{"number": 850, "headRefName": "ms/gate-defer-eligible-run", "url": "u850",
             "title": "t", "files": [{"path": ".github/workflows/gate.yml"}]}]
