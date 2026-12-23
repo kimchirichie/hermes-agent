@@ -421,10 +421,13 @@ KANBAN_CLAIM_CHECK_SCHEMA = _schema(
         "stop. ``verdict='overlapping'`` means an open PR on a *different* branch touches a file "
         "you claimed — read it before building, but it is not a stop. ``clear`` proceeds. "
         "A revision card that maintains an EXISTING PR declares it on a labelled line "
-        "``owning-pr: https://github.com/OWNER/REPO/pull/N``; that PR's own branch claim is "
-        "admitted (``maintenance.admitted_pr``) only while it is the card's resolved repo, the "
-        "sole open PR on the claimed branch, and no competing open card in the lane (this or "
-        "any sibling board) holds the subject."
+        "``owning-pr: https://github.com/OWNER/REPO/pull/N`` (the whole value must be exactly "
+        "one PR URL or ``OWNER/REPO#N``; malformed or contradictory declarations grant "
+        "nothing); that PR's own branch claim is admitted (``maintenance.admitted_pr``) only "
+        "while it is the card's resolved repo, the sole open PR on the claimed branch, no "
+        "competing open card in the lane (this or any sibling board) holds the subject, and "
+        "every sibling board could be inspected (unknown ownership denies admission and is "
+        "reported in ``maintenance_refused``)."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),

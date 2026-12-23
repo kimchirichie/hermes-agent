@@ -98,10 +98,10 @@ def overlaps_allowed(body: Optional[str]) -> bool:
 #: PR/branch/repo, and it is not a switch: no declaration -> today's verdict unchanged.
 _OWNING_PR_URL_RE = re.compile(
     r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
-_OWNING_PR_LINE_RE = re.compile(
-    r"^[ \t]*owning[-_ ]?pr[ \t]*:[ \t]*`?([^`\n]+?)`?[ \t]*$", re.IGNORECASE | re.MULTILINE)
 _OWNING_PR_SHORT_RE = re.compile(
-    r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$")
+    r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)")
+_OWNING_PR_LINE_RE = re.compile(
+    r"^[ \t]*owning[-_ ]?pr[ \t]*:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -115,26 +115,47 @@ class OwningPR:
         return f"https://github.com/{self.repo}/pull/{self.number}"
 
 
+def _parse_owning_pr_value(value: str) -> Optional[OwningPR]:
+    """Parse the ENTIRE labelled value as one PR identity; anything else is ``None``.
+
+    No substring match: a wrapper URL, two URLs on one line, a suffix (``#1413garbage``,
+    ``?query``, trailing slash) or extra prose is malformed, not an identity. Matching the
+    whole value stops an innocent-looking prefix/wrapper from granting an admission.
+    """
+    raw = value.strip()
+    if len(raw) >= 2 and raw.startswith("`") and raw.endswith("`"):
+        raw = raw[1:-1].strip()
+    if "`" in raw:
+        return None
+    url = _OWNING_PR_URL_RE.fullmatch(raw)
+    if url:
+        return OwningPR(url.group(1), int(url.group(2)))
+    short = _OWNING_PR_SHORT_RE.fullmatch(raw)
+    if short:
+        return OwningPR(short.group(1), int(short.group(2)))
+    return None
+
+
 def owning_pr(body: Optional[str]) -> Optional[OwningPR]:
     """The card's explicitly declared owning PR, or ``None``.
 
     Reads ONLY labelled ``owning-pr:`` lines, so prose quoting another lane's PR URL never
-    becomes an admission. ``None`` on no declaration, an unparseable value, or CONFLICTING
-    declarations (fail closed: an ambiguous card gets no admission at all).
+    becomes an admission. ``None`` on no declaration, on ANY malformed declaration (even
+    beside a valid one), or on CONFLICTING declarations (fail closed: an ambiguous card gets
+    no admission at all).
     """
     if not body:
         return None
     found: list[OwningPR] = []
+    declared = False
     for match in _OWNING_PR_LINE_RE.finditer(str(body)):
-        value = (match.group(1) or "").strip()
-        url = _OWNING_PR_URL_RE.search(value)
-        if url:
-            found.append(OwningPR(url.group(1), int(url.group(2))))
-            continue
-        short = _OWNING_PR_SHORT_RE.match(value)
-        if short:
-            found.append(OwningPR(short.group(1), int(short.group(2))))
-        # An unparseable value is ignored (behaves as if undeclared), never guessed.
+        declared = True
+        parsed = _parse_owning_pr_value(match.group(1) or "")
+        if parsed is None:
+            return None  # malformed declaration: fail closed, never ignore
+        found.append(parsed)
+    if not declared:
+        return None
     unique = list(dict.fromkeys(found))
     if len(unique) != 1:
         return None
@@ -156,47 +177,66 @@ def _board_db_path(slug: str) -> Path:
 
 
 def _other_board_claimants(
-    conn: Any, claims: Claims, task_id: Optional[str], role: str,
+    conn: Any, claims: Claims, role: str,
     *, allow_file_overlap: bool = False,
-) -> list[Conflict]:
+) -> tuple[list[Conflict], list[str]]:
     """Open cards of the same ``role`` on OTHER boards that hold this card's subject.
 
-    ``claim_check`` is a worker-scoped read of one board, but competing ownership can sit on
-    a sibling board (a second lane's card for the same branch). Reads sibling board DBs
-    read-only, best-effort; an unreadable board is skipped, never a crash.
+    Returns ``(hits, unknown_boards)``. ``claim_check`` is a worker-scoped read of one board,
+    but competing ownership can sit on a sibling board (a second lane's card for the same
+    branch). Sibling DBs are opened read-only (``mode=ro``, never creating a file). Identity
+    is board-qualified: the current DB is skipped by PATH only, never by local task id, since
+    a sibling board mints its own ids. Any board whose ownership cannot be established
+    (unlisted, locked, corrupt, schema-less, unreadable, vanished) is reported in
+    ``unknown_boards`` instead of being treated as empty — the caller must fail closed.
     """
     if not claims:
-        return []
+        return [], []
     from hermes_cli import kanban_db as _kb
     from hermes_cli.kanban_db_connect import _main_db_file
     current = _main_db_file(conn)
     current_path = str(Path(current).expanduser().resolve()) if current else None
     hits: list[Conflict] = []
-    for meta in _kb.list_boards(include_archived=False):
+    unknown: list[str] = []
+    try:
+        boards = _kb.list_boards(include_archived=False)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        return [], [f"board list unreadable: {exc}"]
+    seen: set[str] = set()
+    for meta in boards:
         slug = meta.get("slug") or _kb.DEFAULT_BOARD
-        path = _board_db_path(slug).expanduser()
-        if not path.exists():
+        try:
+            path = _board_db_path(slug).expanduser().resolve()
+        except OSError as exc:
+            unknown.append(f"{slug}: {exc}")
             continue
-        resolved = str(path.resolve())
+        resolved = str(path)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
         if current_path is not None and resolved == current_path:
             continue
+        if not path.is_file():
+            unknown.append(f"{slug}: database file missing")
+            continue
         try:
-            other = sqlite3.connect(resolved, timeout=3)
-        except sqlite3.Error:
+            other = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        except sqlite3.Error as exc:
+            unknown.append(f"{slug}: {exc}")
             continue
         other.row_factory = sqlite3.Row
         try:
             hits.extend(find_conflicts(
-                other, claims, role, exclude=[task_id] if task_id else (),
+                other, claims, role, exclude=(),
                 allow_file_overlap=allow_file_overlap))
-        except sqlite3.Error:
-            continue
+        except sqlite3.Error as exc:
+            unknown.append(f"{slug}: {exc}")
         finally:
             try:
                 other.close()
             except sqlite3.Error:
                 pass
-    return hits
+    return hits, unknown
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -691,10 +731,14 @@ def claim_check(
     #     3. it is the ONLY open PR on that head branch (a second PR on the same branch is a
     #        competing lane, not maintenance);
     #     4. no open card in the same lane on THIS board or ANY sibling board holds the claim
-    #        (a competing active builder is never excused).
+    #        (a competing active builder is never excused), and every sibling board's ownership
+    #        could actually be inspected — a locked/corrupt/unreadable/missing board is
+    #        unknown ownership and DENIES admission (fail closed; no evidence is not no
+    #        competitor);
     #   Absent a declaration, on any mismatch, or when GitHub was not consulted, today's
     #   ``claimed`` verdict stands unchanged. There is no switch and no global disable.
     admitted: Optional[dict] = None
+    refused_unknown: list[str] = []
     owning = owning_pr(body)
     if owning is not None and board_hits == [] and resolved and prs is not None:
         if owning.repo.lower() == str(resolved).lower():
@@ -703,12 +747,19 @@ def claim_check(
             if len(declared) == 1 and not others:
                 own_head = (declared[0].get("head") or "").lower()
                 if own_head and own_head in claims.branches:
-                    sibling_hits = _other_board_claimants(
-                        conn, claims, row["id"] if row is not None else None, role,
+                    sibling_hits, sibling_unknown = _other_board_claimants(
+                        conn, claims, role,
                         allow_file_overlap=overlaps_allowed(body))
-                    if not sibling_hits:
+                    if sibling_unknown:
+                        refused_unknown = sibling_unknown
+                    elif not sibling_hits:
                         admitted = declared[0]
                         branch_prs = [p for p in branch_prs if p is not declared[0]]
+    if refused_unknown:
+        payload["maintenance_refused"] = {
+            "reason": "sibling board ownership could not be established; maintenance denied",
+            "unknown_boards": refused_unknown,
+        }
     if admitted is not None and owning is not None:
         payload["maintenance"] = {
             "admitted_pr": {"number": admitted.get("number"), "url": admitted.get("url"),
@@ -722,6 +773,10 @@ def claim_check(
         bits += [f"PR #{p['number']} ({p['url']}) is the same head branch {p['subject']}"
                  for p in branch_prs]
         payload["reason"] = "already in flight: " + "; ".join(bits)
+        if refused_unknown:
+            payload["reason"] += (
+                "; owning-PR maintenance denied: sibling board ownership unknown ("
+                + "; ".join(refused_unknown) + ")")
     elif payload["verdict"] == "overlapping":
         bits = [f"PR #{p['number']} ({p['url']}) also touches {p['subject']}" for p in file_prs]
         payload["reason"] = ("open but on another branch — confirm it is not the same change: "

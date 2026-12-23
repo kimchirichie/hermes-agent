@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -277,6 +279,36 @@ def _stub_prs(monkeypatch, prs: list[dict]) -> None:
                         lambda *a, **k: SimpleNamespace(returncode=0, stdout=json.dumps(prs)))
 
 
+def _raw_sibling_board(home: Path, slug: str, *, task_id: str = "t_competitor",
+                       title: str = "Apply delivered checkin changes",
+                       body: str = f"branch: {OWNING_BRANCH}",
+                       branch_name: str = OWNING_BRANCH,
+                       status: str = "running") -> Path:
+    """A minimal named sibling board on disk (board.json + tasks DB), independent of kb."""
+    board = home / "kanban" / "boards" / slug
+    board.mkdir(parents=True)
+    (board / "board.json").write_text(json.dumps({"slug": slug, "name": slug}), encoding="utf-8")
+    db = board / "kanban.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, "
+        "assignee TEXT, branch_name TEXT, created_at INTEGER, project_id TEXT)")
+    conn.execute(
+        "INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (task_id, title, body, status, "ms-worker", branch_name, 1, None))
+    conn.commit()
+    conn.close()
+    return db
+
+
+def _assert_maintenance_denied(payload: dict, unknown_fragment: str) -> None:
+    assert payload["verdict"] == "claimed"
+    assert "maintenance" not in payload
+    refused = payload["maintenance_refused"]
+    assert refused["unknown_boards"]
+    assert any(unknown_fragment in entry for entry in refused["unknown_boards"])
+
+
 def test_owning_pr_parser_reads_only_the_labelled_line():
     assert kc_claims.owning_pr(f"owning-pr: {OWNING_PR_URL}\n") == kc_claims.OwningPR(
         "Sin-Brothers-LLC/omni-pipeline", 1412)
@@ -420,6 +452,195 @@ def test_conflicting_owning_pr_declarations_fail_closed(kanban_home, monkeypatch
         payload = kc_claims.claim_check(conn, task_id=mine)
     assert payload["verdict"] == "claimed"
     assert "maintenance" not in payload
+
+
+@pytest.mark.parametrize("declaration", [
+    f"{OWNING_PR_URL} https://github.com/Sin-Brothers-LLC/omni-pipeline/pull/1413",
+    f"https://not-github.invalid/?next={OWNING_PR_URL}",
+    f"{OWNING_PR_URL}/",
+    f"{OWNING_PR_URL}#fragment",
+    f"{OWNING_PR_URL}?query=1",
+    f"prefix {OWNING_PR_URL}",
+    f"{OWNING_PR_URL} suffix",
+    "http://github.com/Sin-Brothers-LLC/omni-pipeline/pull/1412",
+    "Sin-Brothers-LLC/omni-pipeline#1413garbage",
+    "",
+])
+def test_owning_pr_parser_rejects_inexact_declaration_values(declaration):
+    assert kc_claims.owning_pr(f"owning-pr: {declaration}\n") is None
+
+
+def test_owning_pr_parser_rejects_a_malformed_additional_declaration():
+    # One valid line is not enough: a malformed second declaration makes the card ambiguous.
+    assert kc_claims.owning_pr(
+        f"owning-pr: {OWNING_PR_URL}\n"
+        "owning-pr: Sin-Brothers-LLC/omni-pipeline#1413garbage\n") is None
+    assert kc_claims.owning_pr(
+        "owning-pr: Sin-Brothers-LLC/omni-pipeline#1413garbage\n"
+        f"owning-pr: {OWNING_PR_URL}\n") is None
+    # Exact backticked forms are still single identities.
+    assert kc_claims.owning_pr(f"owning-pr: `{OWNING_PR_URL}`\n") == kc_claims.OwningPR(
+        "Sin-Brothers-LLC/omni-pipeline", 1412)
+    assert kc_claims.owning_pr(
+        "owning-pr: `Sin-Brothers-LLC/omni-pipeline#1412`\n") == kc_claims.OwningPR(
+        "Sin-Brothers-LLC/omni-pipeline", 1412)
+
+
+@pytest.mark.parametrize("body", [
+    _owning_body(url=f"{OWNING_PR_URL} https://github.com/Sin-Brothers-LLC/omni-pipeline/pull/1413"),
+    _owning_body(url=f"https://not-github.invalid/?next={OWNING_PR_URL}"),
+    _owning_body(url=OWNING_PR_URL,
+                 extra="owning-pr: Sin-Brothers-LLC/omni-pipeline#1413garbage\n"),
+    _owning_body(url=f"{OWNING_PR_URL}/"),
+    _owning_body(url=f"prefix {OWNING_PR_URL}"),
+    _owning_body(url=f"{OWNING_PR_URL} trailing"),
+])
+def test_malformed_or_contradictory_owning_pr_is_not_admitted(kanban_home, monkeypatch, body):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=body,
+                   assignee="ms-worker")
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    assert payload["verdict"] == "claimed"
+    assert "maintenance" not in payload
+
+
+def test_short_form_owning_pr_is_admitted(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(
+        title="Revise existing omni-pipeline PR #1412",
+        body=f"owning-pr: Sin-Brothers-LLC/omni-pipeline#1412\n"
+             f"repo: Sin-Brothers-LLC/omni-pipeline\nbranch: {OWNING_BRANCH}\n",
+        assignee="ms-worker")
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    assert payload["verdict"] == "clear"
+    assert payload["maintenance"]["admitted_pr"]["number"] == 1412
+
+
+def test_readable_sibling_board_without_a_competitor_still_admits(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+    _raw_sibling_board(kanban_home, "sibling", task_id="t_other", title="Unrelated change",
+                       body="branch: ms/other-branch", branch_name="ms/other-branch",
+                       status="running")
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    assert payload["verdict"] == "clear"
+    assert payload["maintenance"]["admitted_pr"]["number"] == 1412
+    assert "maintenance_refused" not in payload
+
+
+def test_cross_board_competitor_with_the_same_local_id_still_blocks(kanban_home, monkeypatch):
+    # Board-qualified identity: a sibling card that happens to share this card's local id is a
+    # DIFFERENT card and still competes.
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+    _raw_sibling_board(kanban_home, "sibling", task_id=mine)
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    assert payload["verdict"] == "claimed"
+    assert "maintenance" not in payload
+    assert payload["board"] == []  # the competing card lives on the sibling board
+
+
+def test_locked_sibling_board_denies_maintenance(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+    db = _raw_sibling_board(kanban_home, "locked")
+    locker = sqlite3.connect(db)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        with kbc.connect_closing() as conn:
+            payload = kc_claims.claim_check(conn, task_id=mine)
+    finally:
+        locker.rollback()
+        locker.close()
+    _assert_maintenance_denied(payload, "locked")
+
+
+def test_corrupt_sibling_board_denies_maintenance(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+    board = kanban_home / "kanban" / "boards" / "corrupt"
+    board.mkdir(parents=True)
+    (board / "board.json").write_text(json.dumps({"slug": "corrupt", "name": "corrupt"}),
+                                      encoding="utf-8")
+    (board / "kanban.db").write_bytes(b"not a sqlite database" * 128)
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    _assert_maintenance_denied(payload, "corrupt")
+
+
+def test_schema_incompatible_sibling_board_denies_maintenance(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+    board = kanban_home / "kanban" / "boards" / "schema"
+    board.mkdir(parents=True)
+    (board / "board.json").write_text(json.dumps({"slug": "schema", "name": "schema"}),
+                                      encoding="utf-8")
+    conn = sqlite3.connect(board / "kanban.db")
+    conn.execute("CREATE TABLE unrelated (x TEXT)")
+    conn.commit()
+    conn.close()
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    _assert_maintenance_denied(payload, "schema")
+
+
+def test_inaccessible_sibling_board_denies_maintenance(kanban_home, monkeypatch):
+    if os.geteuid() == 0:
+        pytest.skip("root ignores mode 000")
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+    db = _raw_sibling_board(kanban_home, "inaccessible")
+    db.chmod(0)
+    try:
+        with kbc.connect_closing() as conn:
+            payload = kc_claims.claim_check(conn, task_id=mine)
+    finally:
+        db.chmod(0o600)
+    _assert_maintenance_denied(payload, "inaccessible")
+
+
+def test_disappearing_sibling_board_denies_maintenance(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+    db = _raw_sibling_board(kanban_home, "vanishing")
+    real_list_boards = kb.list_boards
+
+    def list_then_vanish(*, include_archived: bool = True):
+        result = real_list_boards(include_archived=include_archived)
+        if db.exists():
+            db.unlink()
+        return result
+
+    monkeypatch.setattr(kb, "list_boards", list_then_vanish)
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    _assert_maintenance_denied(payload, "vanishing")
+    assert any("database file missing" in e for e in payload["maintenance_refused"]["unknown_boards"])
+
+
+def test_unlistable_boards_deny_maintenance(kanban_home, monkeypatch):
+    _stub_prs(monkeypatch, [_pr(1412)])
+    mine = _create(title="Revise existing omni-pipeline PR #1412", body=_owning_body(),
+                   assignee="ms-worker")
+
+    def broken_list_boards(*, include_archived: bool = True):
+        raise OSError("boards directory unreadable")
+
+    monkeypatch.setattr(kb, "list_boards", broken_list_boards)
+    with kbc.connect_closing() as conn:
+        payload = kc_claims.claim_check(conn, task_id=mine)
+    _assert_maintenance_denied(payload, "board list unreadable")
 
 
 def test_open_prs_and_pr_conflicts_read_the_github_shape(monkeypatch):
