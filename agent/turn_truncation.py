@@ -484,6 +484,7 @@ def recover_from_truncation(
         agent._vprint(f"{agent.log_prefix}{line}", force=True, diagnostic=True)
         return st.end_turn(user_response, error)
     st.window_filled = _prompt_filled_window(agent, response)
+    _provider_fr = getattr(response, "_provider_finish_reason", None)
     if st.is_stub and getattr(response, "_clean_eof", False):
         _banner = ("Response truncated — server ended the stream without ever sending finish_reason "
                    "(no transport error — the server or a proxy closed the stream cleanly)")
@@ -492,12 +493,16 @@ def recover_from_truncation(
     elif st.window_filled:
         _banner = (f"Response truncated (finish_reason='length') - the prompt filled the context window "
                    f"({st.window_filled[0]:,}/{st.window_filled[1]:,} tokens)")
+    elif _provider_fr and _provider_fr != "length":
+        _banner = (f"Response cut — provider finished with finish_reason={_provider_fr!r} but the tool-call "
+                   "arguments were not valid JSON (malformed tool-call envelope, not an output-token cap)")
     else:
         _banner = "Response truncated (finish_reason='length') - model hit max output tokens"
     agent._vprint(f"{agent.log_prefix}⚠️  {_banner}", force=True, diagnostic=True)
     logger.info(
-        "%sAPI call #%s truncated: finish_reason=%s out=%s cap=%s model=%s",
+        "%sAPI call #%s truncated: finish_reason=%s%s out=%s cap=%s model=%s",
         agent.log_prefix, api_call_count, finish_reason,
+        f" provider_finish_reason={_provider_fr}" if _provider_fr and _provider_fr != finish_reason else "",
         normalize_usage(getattr(response, "usage", None), provider=agent.provider, api_mode=agent.api_mode).output_tokens,
         agent._requested_output_cap_from_api_kwargs(api_kwargs), agent.model,
     )

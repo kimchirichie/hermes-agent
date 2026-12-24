@@ -20,6 +20,12 @@ This guard is intentionally generous so complex legitimate cards are never choke
 
 Only active when ``owned_kanban_task()`` is True (never chat, cron, or subagents).
 Every threshold is env-tunable and can be disabled with ``HERMES_KANBAN_THINKING_GUARD=0``.
+
+A truncation counts only when the PROVIDER reported ``finish_reason == "length"``: the stream
+assembler also stamps "length" when a reply's tool-call arguments will not parse after the provider
+finished normally ("stop"/"tool_calls" — a malformed tool-call envelope), and that is a retry case,
+not the runaway-thinking signal this guard watches for (``turn_response_check`` passes the
+provider-reported value recorded as ``response._provider_finish_reason``).
 """
 
 from __future__ import annotations

@@ -3242,6 +3242,11 @@ class _StreamingCall(StreamingWaitMonitor):
         response = SimpleNamespace(id=response_id or ("stream-" + str(uuid.uuid4())), model=model_name, usage=usage_obj,
             provider=upstream_provider,
             choices=[SimpleNamespace(index=0, message=message, finish_reason=effective_finish_reason)])
+        # What the PROVIDER reported, before ``has_truncated_tool_args`` overrode it to "length".
+        # A provider that finished normally ("stop"/"tool_calls") while the tool-call arguments
+        # would not parse sent a malformed envelope, not an output-length cut: the thinking guard
+        # keys on real ``finish_reason == "length"`` stops and must not count this as one.
+        response._provider_finish_reason = finish_reason or effective_finish_reason
         # A held router timeout shim (#68396) is rejected by validate_response and retried;
         # releasing its text here would show the provider failure as assistant output.
         if not is_router_timeout_shim(response):

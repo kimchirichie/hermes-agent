@@ -242,7 +242,13 @@ def check_api_response(
 
     if finish_reason == "length":
         from agent.kanban_thinking_guard import maybe_halt_on_truncations, record_turn_truncation
-        record_turn_truncation(agent, finish_reason)
+        # Count toward the guard only what the PROVIDER ended as a length stop. A reply whose
+        # tool-call arguments were an unparseable envelope while the provider finished normally
+        # ("stop"/"tool_calls") is a malformed tool call — the retry path below still recovers
+        # it, but it is not the runaway-thinking signal this guard watches for.
+        record_turn_truncation(
+            agent, getattr(response, "_provider_finish_reason", finish_reason) or finish_reason
+        )
         _trunc_halt = maybe_halt_on_truncations(agent, messages, api_call_count=api_call_count)
         if _trunc_halt is not None:
             from agent.message_metadata import append_message

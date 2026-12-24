@@ -173,6 +173,41 @@ def test_truncation_warning_and_hard_halt(owned_kanban_env):
     assert "4 output truncations" in blocked[0]
 
 
+def test_malformed_tool_envelope_with_provider_stop_is_not_counted(owned_kanban_env):
+    """A provider that finished normally while the tool-call args would not parse (a malformed
+    envelope, e.g. Spark DSML kept as content) is not an output-length truncation: the streaming
+    assembly stamps finish_reason='length' for recovery, but the guard must key on what the
+    provider reported."""
+    from agent.chat_completion_helpers import _StreamingCall
+
+    call = _StreamingCall.__new__(_StreamingCall)
+    call.agent = SimpleNamespace(log_prefix="", _vprint=lambda *a, **k: None)
+    acc = {0: {"id": "call_1", "type": "function", "function": {"name": "tool_call", "arguments": '{"calls":'}}}
+    response = call._finish_chat_stream(
+        stream=None, role="assistant", content_parts=[], reasoning_parts=["thinking"],
+        tool_calls_acc=acc, finish_reason="stop", model_name="spark-box:deepseek-flash-ab",
+        usage_obj=None, flush_pending=lambda: None,
+    )
+    assert response.choices[0].finish_reason == "length"
+    assert response._provider_finish_reason == "stop"
+
+    agent = _make_agent(session_reasoning_tokens=22_621)
+    msgs = [{"role": "tool", "name": "terminal", "content": "ok"}]
+    for _ in range(DEFAULT_HARD_TRUNCATIONS):
+        assert record_turn_truncation(agent, response._provider_finish_reason) == 0
+    assert agent._kanban_thinking_truncations == 0
+    assert maybe_halt_on_truncations(agent, msgs, api_call_count=61) is None
+    assert agent._kanban_thinking_guard_halted is False
+
+    # Control: a provider-confirmed length stop still counts and trips Stage 2 at the threshold.
+    for _ in range(DEFAULT_HARD_TRUNCATIONS):
+        record_turn_truncation(agent, "length")
+    assert agent._kanban_thinking_truncations == DEFAULT_HARD_TRUNCATIONS
+    assert maybe_halt_on_truncations(
+        agent, msgs, api_call_count=62, block_fn=lambda r: True
+    ) is not None
+
+
 def test_per_model_custom_provider_extra_body_targeting():
     cps = [
         {
