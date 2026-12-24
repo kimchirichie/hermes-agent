@@ -41,6 +41,7 @@ from agent.auxiliary_custom_credentials import (
 from agent.errors import InvalidProviderResponseError
 from agent.opencode_affinity import layer_caller_headers
 from agent.auxiliary_fallback_recovery import reapply_repairs
+from agent.auxiliary_main_fallback import _main_route_override_args, _try_main_agent_model_fallback
 from agent.auxiliary_managed_local import _is_managed_local_endpoint
 from agent.auxiliary_reasoning_floor import remember_reasoning_floor, with_reasoning_floor
 from agent.auxiliary_profile_gates import (
@@ -4027,50 +4028,6 @@ def _failed_backend_skip(
     return _skip
 
 
-def _try_main_agent_model_fallback(
-    failed_provider: str, task: str | None = None, reason: str = "error",
-    failed_model: Optional[str] = None, failed_base_url: str = "", failure_scope: Any = None,
-) -> tuple[Optional[Any], Optional[str], str]:
-    """Last-resort fallback to the main agent provider + model after the configured chain is exhausted.
-    ``failed_model`` scoping per ``_failed_backend_skip``; same-URL custom endpoints serve many models,
-    so a hung aux model says nothing about the main model's health. Returns (client, model, label) or (None, None, "")."""
-    main_provider = (_read_main_provider() or "").strip()
-    main_model = (_read_main_model() or "").strip()
-    if main_provider.lower() == "moa":
-        # MoA virtual provider: fall back to the preset's aggregator (the acting model).
-        _agg_provider, _agg_model = _resolve_moa_aggregator(main_model)
-        if not _agg_provider or not _agg_model:
-            return None, None, ""
-        main_provider, main_model = _agg_provider, _agg_model
-    if not main_provider or not main_model or main_provider.lower() in {"auto", ""}:
-        return None, None, ""
-    if task == "vision" and (
-            main_provider in _PROVIDERS_WITHOUT_VISION or not _main_model_supports_vision(main_provider, main_model)):
-        # Same capability gate as the auto-route (_vision_main_provider_client): handing an image to a
-        # text-only main model turns a transient 429 into a guaranteed 400 (#108349).
-        logger.info("Auxiliary vision: %s on %s — main agent provider %s accepts no image input, not falling back",
-                    reason, failed_provider, main_provider)
-        return None, None, ""
-    main_base_url = _custom_health_base_url(main_provider)
-    if _failed_backend_skip(
-            failed_provider, failed_model, failed_base_url=failed_base_url,
-            failure_scope=failure_scope)(main_provider, main_model, main_base_url):
-        return None, None, ""
-    if _is_provider_unhealthy(main_provider, main_base_url, main_model):
-        _log_skip_unhealthy(main_provider, task, base_url=main_base_url, model=main_model)
-        return None, None, ""
-    try:
-        client, resolved_model = resolve_provider_client(provider=main_provider, model=main_model)
-    except Exception:
-        client, resolved_model = None, None
-    if client is None:
-        return None, None, ""
-    label = f"main-agent({main_provider})"
-    logger.info("Auxiliary %s: %s on %s — falling back to main agent model %s (%s)",
-                task or "call", reason, failed_provider, label, resolved_model or main_model)
-    return client, resolved_model or main_model, label
-
-
 # Context-window screening for runtime fallback chains: the startup feasibility check filters
 # too-small aux models; runtime chains must too, or compression stops at a reachable-but-too-small
 # candidate. ``None`` (unknown) passes through.
@@ -4318,33 +4275,9 @@ def _try_main_provider_route(
     """Step 1: route aux onto the main provider + main model; None if unusable."""
     if not (main_provider and main_model and main_provider not in {"auto", ""}):
         return None
-    resolved_provider = main_provider
-    explicit_base_url = runtime_base_url or None
-    health_base_url = _custom_health_base_url(main_provider, explicit_base_url)
-    explicit_api_key = None
-    if runtime_base_url and main_provider == "custom":
-        # Anonymous custom endpoint — pass through explicit base_url + api_key.
-        explicit_api_key = runtime_api_key or None
-    elif main_provider.startswith("custom:"):
-        # Named custom provider (custom_providers / providers dict entry).
-        _has_named_entry = False
-        with contextlib.suppress(ImportError):
-            from hermes_cli.runtime_provider import _get_named_custom_provider
-            _has_named_entry = _get_named_custom_provider(main_provider) is not None
-        if _has_named_entry:
-            # KEEP the full ``custom:<name>`` so the named arm honours the entry's api_mode
-            # (collapsing to "custom" strips /anthropic → 404s). base_url/api_key come from the entry.
-            explicit_base_url = None
-        elif runtime_base_url:
-            # Config-less named custom provider (live runtime only): anonymous custom arm + runtime key.
-            # See #34777.
-            resolved_provider = "custom"
-            explicit_api_key = runtime_api_key or None
-        elif runtime_api_key:
-            explicit_api_key = runtime_api_key
-    elif runtime_api_key:
-        # Pin aux to the main session's working key, not a re-selected (maybe exhausted) pool key.
-        explicit_api_key = runtime_api_key
+    health_base_url = _custom_health_base_url(main_provider, runtime_base_url or None)
+    resolved_provider, explicit_base_url, explicit_api_key = _main_route_override_args(
+        main_provider, runtime_base_url, runtime_api_key)
     # Skip if the main provider was recently 402'd (unhealthy TTL bounds the bypass).
     main_chain_label = _normalize_chain_label(resolved_provider)
     if main_chain_label and _is_provider_unhealthy(main_chain_label, health_base_url):
