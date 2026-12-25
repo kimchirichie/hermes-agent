@@ -262,7 +262,9 @@ class GatewayKanbanWatchersMixin:
         loop exits and an external `hermes kanban daemon` is expected. Each
         tick runs :func:`kanban_db_dispatch.dispatch_once` in a thread; one tick's
         failure never stops the next. Shutdown: ``self._running`` is checked
-        between ticks and the in-flight ``to_thread`` returns on its own.
+        between ticks and the in-flight ``to_thread`` returns on its own. The
+        tick's own work counts toward the interval, so the gap between ticks is
+        ``interval`` whenever a tick finishes inside it.
         """
         boot = self._kanban_dispatcher_boot()
         if boot is None:
@@ -284,6 +286,7 @@ class GatewayKanbanWatchersMixin:
 
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
         while self._running:
+            tick_started = time.monotonic()
             try:
                 # Reap zombies before per-board work so a board DB failure
                 # cannot block cleanup of unrelated workers.
@@ -333,6 +336,10 @@ class GatewayKanbanWatchersMixin:
             except Exception:
                 logger.exception("kanban dispatcher: unexpected watcher error")
 
-            await self._sleep_between_ticks(interval)
+            # Deadline-based cadence: the tick's own work counts toward the interval, so a
+            # tick that does 10s of work still starts every 60s instead of every 70s. The
+            # Watchtower beat measures the gap between board-lock acquisitions against a
+            # fixed window; a work-inflated period reads there as a stalled dispatcher.
+            await self._sleep_between_ticks(interval - (time.monotonic() - tick_started))
 
         self._release_kanban_dispatcher_lock()
