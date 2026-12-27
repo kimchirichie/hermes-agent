@@ -277,6 +277,10 @@ try:
     from starlette.websockets import WebSocketDisconnect as _WebSocketDisconnect
 except ImportError:  # pragma: no cover - starlette is a required install path
     _WebSocketDisconnect = Exception  # type: ignore[assignment]
+try:
+    from starlette.websockets import WebSocketDisconnected as _WebSocketDisconnected
+except ImportError:  # older Starlette builds lack WebSocketDisconnected
+    _WebSocketDisconnected = _WebSocketDisconnect  # type: ignore[assignment]
 
 
 @dataclass(eq=False)
@@ -1267,8 +1271,9 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 _note_dashboard_client_activity()
             except _SendFailed:
                 raise
-            except _WebSocketDisconnect as exc:
+            except (_WebSocketDisconnect, _WebSocketDisconnected) as exc:
                 lanes.disconnect_reason = f"client_disconnect(code={getattr(exc, 'code', None)},reason={getattr(exc, 'reason', None)})"
+                _log.debug("ws client disconnected peer=%s reason=%s", peer, lanes.disconnect_reason)
                 break
             except Exception:
                 lanes.disconnect_reason = "receive_failed"

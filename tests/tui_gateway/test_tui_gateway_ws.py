@@ -617,3 +617,41 @@ def test_legacy_fallback_never_writes_an_authority_owned_session(monkeypatch, tm
         row = session_row(db, "owned")
         assert row is not None and not row.get("archived") and row["runtime_revision"] == revision
         assert "owned" in authority.sessions
+
+
+def test_ws_receive_websocket_disconnected_logs_debug_not_exception(monkeypatch, caplog):
+    """Starlette's WebSocketDisconnected (a RuntimeError, not a WebSocketDisconnect subclass)
+    must exit the read loop as a benign client disconnect at DEBUG instead of flooding
+    gateway.error.log with ERROR tracebacks."""
+    import logging
+
+    monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0)
+
+    class _Disconnected(RuntimeError):
+        pass
+
+    monkeypatch.setattr(ws_mod, "_WebSocketDisconnected", _Disconnected)
+
+    class FakeWS:
+        async def accept(self):
+            pass
+
+        async def send_text(self, line):
+            pass
+
+        async def receive_text(self):
+            raise _Disconnected('WebSocket is not connected. Need to call "accept" first.')
+
+        async def close(self):
+            pass
+
+    with caplog.at_level(logging.DEBUG, logger=ws_mod._log.name):
+        asyncio.run(ws_mod.handle_ws(FakeWS()))
+
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], [
+        (r.levelname, r.getMessage()) for r in caplog.records
+    ]
+    assert any(
+        r.levelno == logging.DEBUG and "ws client disconnected" in r.getMessage()
+        for r in caplog.records
+    )
