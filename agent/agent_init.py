@@ -2040,6 +2040,20 @@ def init_agent(
         if isinstance(key, str) and isinstance(value, bool)
     }
     agent._credential_pool = credential_pool
+    # Subscription-owned Codex models must not silently bill api.openai.com: a config edit,
+    # persisted session override or resumed row that lands here on the paid host is redirected
+    # to the ChatGPT Codex subscription lane when the profile holds a Codex login; a broken
+    # Codex login fails the turn loudly (AuthError) instead of falling back to the paid API.
+    from hermes_cli.codex_subscription_guard import guard_agent_route
+    _codex_guard = guard_agent_route(provider=provider_name, base_url=base_url, model=agent.model)
+    if _codex_guard:
+        provider_name = agent.provider = _codex_guard["provider"]
+        agent.requested_provider = _codex_guard["requested_provider"]
+        base_url = agent.base_url = _codex_guard["base_url"]
+        api_key = _codex_guard["api_key"]
+        api_mode = _codex_guard["api_mode"] or api_mode
+        credential_pool = _codex_guard["credential_pool"]
+        agent._credential_pool = credential_pool
     agent.acp_command = acp_command or command
     agent.acp_args = list(acp_args or args or [])
     _resolve_api_mode(agent, api_mode, provider_name, base_url)

@@ -1487,6 +1487,9 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     from hermes_cli.runtime_provider_missing_key import raise_if_declared_key_missing
     raise_if_declared_key_missing(requested_provider, runtime, _get_model_config(), _FROZEN_RUNTIME_CONFIG.get(),
                                   explicit_api_key=explicit_api_key)
+    from hermes_cli.codex_subscription_guard import apply_paid_openai_codex_guard
+    guard_model = target_model or _get_model_config().get("default") or ""
+    runtime = apply_paid_openai_codex_guard(runtime, guard_model)
     return mark_launch_key(runtime, explicit_api_key)
 
 

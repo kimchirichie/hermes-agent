@@ -1107,6 +1107,18 @@ def detect_provider_for_model(
     if not name:
         return None
 
+    from hermes_cli.codex_subscription_guard import is_codex_subscription_model
+    codex_owned = is_codex_subscription_model(name)
+    if codex_owned and (current_provider or "").strip().lower() != "openai-codex":
+        # An unprefixed codex-subscription slug stays on the ChatGPT Codex subscription lane
+        # when the profile has a login, else stays on the configured provider — never an
+        # auto-switch onto the paid OpenAI API host (the 2026-12-29 Astra burst billed
+        # api.openai.com this way) or a metered reseller. With no current provider yet, name
+        # the subscription lane so the credential step fails loudly there.
+        if provider_has_credentials("openai-codex"):
+            return ("openai-codex", name)
+        return ("openai-codex", name) if (current_provider or "").strip().lower() in {"", "auto"} else None
+
     # The current provider's LIVE catalog outranks every static guess: a model it already serves
     # (Codex early-access ids, Portal-only slugs, Ollama Cloud models absent from _PROVIDER_MODELS)
     # must never re-route the session to another vendor or to metered OpenRouter.

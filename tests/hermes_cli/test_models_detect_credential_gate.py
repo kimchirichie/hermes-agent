@@ -59,10 +59,12 @@ class TestSharedSlugTiebreak:
 
     def test_shared_slug_keeps_first_catalog_when_it_is_usable(self, no_live_catalog, authed):
         authed.update({"openai-api", "openai-codex"})
-        assert models.detect_provider_for_model("gpt-5.6-luna", "deepseek") == ("openai-api", "gpt-5.6-luna")
+        # Both first-party catalogs are usable: the Codex subscription lane wins for a
+        # subscription-owned slug instead of the paid api.openai.com catalog.
+        assert models.detect_provider_for_model("gpt-5.6-luna", "deepseek") == ("openai-codex", "gpt-5.6-luna")
         authed.clear()
-        # Nothing usable anywhere: a fresh session still fails loudly on the first guess.
-        assert models.detect_provider_for_model("gpt-5.6-luna", "auto") == ("openai-api", "gpt-5.6-luna")
+        # Nothing usable anywhere: a fresh session still fails loudly on a named candidate.
+        assert models.detect_provider_for_model("gpt-5.6-luna", "auto") == ("openai-codex", "gpt-5.6-luna")
 
     def test_first_party_home_beats_reseller_relisting(self, no_live_catalog, authed, monkeypatch):
         """A declared relisting (MiniMax's ``DeepSeek-Flash``) changes ownership nowhere: every
