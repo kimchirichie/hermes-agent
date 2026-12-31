@@ -21,12 +21,21 @@ logger = logging.getLogger(__name__)
 class BoardDefaults:
     skills: tuple[str, ...] = ()
     docker_volumes: tuple[str, ...] = ()
+    docker_image: str = ""
+    git_url: str = ""
     repo: str = ""
     allowed_repos: tuple[str, ...] = ()
 
     @property
     def is_empty(self) -> bool:
-        return not (self.skills or self.docker_volumes or self.repo or self.allowed_repos)
+        return not (
+            self.skills
+            or self.docker_volumes
+            or self.docker_image
+            or self.git_url
+            or self.repo
+            or self.allowed_repos
+        )
 
 
 def _str_tuple(raw: Any) -> tuple[str, ...]:
@@ -96,6 +105,8 @@ def resolve_board_defaults(
 
     skills = _str_tuple(entry.get("skills"))
     docker_volumes = _str_tuple(entry.get("docker_volumes"))
+    docker_image = str(entry.get("docker_image") or "").strip()
+    git_url = str(entry.get("git_url") or "").strip()
     repo = str(entry.get("repo") or "").strip()
     allowed_repos = _str_tuple(entry.get("allowed_repos"))
     if not allowed_repos and repo:
@@ -108,6 +119,8 @@ def resolve_board_defaults(
     return BoardDefaults(
         skills=skills,
         docker_volumes=docker_volumes,
+        docker_image=docker_image,
+        git_url=git_url,
         repo=repo,
         allowed_repos=allowed_repos,
     )

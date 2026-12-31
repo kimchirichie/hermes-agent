@@ -3322,8 +3322,13 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         env["TERMINAL_DOCKER_VOLUMES"] = merge_docker_volumes(
             env.get("TERMINAL_DOCKER_VOLUMES"), _spawn_defaults.docker_volumes
         )
+    if _spawn_defaults.docker_image:
+        env["TERMINAL_DOCKER_IMAGE"] = _spawn_defaults.docker_image
+        env["TERMINAL_DOCKER_IMAGE_PINNED"] = "1"
     if _spawn_defaults.repo:
         env["HERMES_KANBAN_REPO"] = _spawn_defaults.repo
+    if _spawn_defaults.git_url:
+        env["HERMES_KANBAN_GIT_URL"] = _spawn_defaults.git_url
     if _spawn_defaults.allowed_repos:
         env["HERMES_KANBAN_ALLOWED_REPOS"] = ",".join(_spawn_defaults.allowed_repos)
     # kanban_comment reads HERMES_PROFILE for its default author; `-p` alone

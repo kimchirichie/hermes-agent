@@ -57,11 +57,15 @@ def build_kanban_policy(connection, params, config):
     cwd = task.workspace_path
     private = {}
     policy = kanban_launch_policy(task, cwd, config, private)
-    if board_defaults.docker_volumes:
+    if board_defaults.docker_volumes or board_defaults.docker_image:
         terminal = json.loads(policy.terminal_json)
-        terminal['TERMINAL_DOCKER_VOLUMES'] = merge_docker_volumes(
-            terminal.get('TERMINAL_DOCKER_VOLUMES'), board_defaults.docker_volumes
-        )
+        if board_defaults.docker_volumes:
+            terminal['TERMINAL_DOCKER_VOLUMES'] = merge_docker_volumes(
+                terminal.get('TERMINAL_DOCKER_VOLUMES'), board_defaults.docker_volumes
+            )
+        if board_defaults.docker_image:
+            terminal['TERMINAL_DOCKER_IMAGE'] = board_defaults.docker_image
+            terminal['TERMINAL_DOCKER_IMAGE_PINNED'] = '1'
         policy = replace(policy, terminal_json=json.dumps(terminal))
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
@@ -70,6 +74,8 @@ def build_kanban_policy(connection, params, config):
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
     if board_defaults.repo:
         context['repo'] = board_defaults.repo
+    if board_defaults.git_url:
+        context['git_url'] = board_defaults.git_url
     if board_defaults.allowed_repos:
         context['allowed_repos'] = list(board_defaults.allowed_repos)
     context['db'] = str(path)
@@ -196,7 +202,8 @@ def bind_worker_context(frame):
         'HERMES_KANBAN_WORKSPACES_ROOT': context['workspaces_root'], 'HERMES_PROFILE': context['profile'],
         'HERMES_SESSION_SOURCE': 'kanban'}
     for key, value in (('HERMES_KANBAN_BRANCH', context['branch']), ('HERMES_TENANT', context['tenant']),
-                       ('HERMES_KANBAN_REPO', context.get('repo'))):
+                       ('HERMES_KANBAN_REPO', context.get('repo')),
+                       ('HERMES_KANBAN_GIT_URL', context.get('git_url'))):
         if value:
             env[key] = value
     if context.get('allowed_repos'):

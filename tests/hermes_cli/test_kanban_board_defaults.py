@@ -105,6 +105,8 @@ def test_build_kanban_policy_injects_board_skills_volumes_and_repo(tmp_path, mon
         "    cs:\n"
         "      profiles: [worker, reviewer]\n"
         "      skills: [omni-cs-sandbox-workflow]\n"
+        "      docker_image: nexus-python:latest\n"
+        "      git_url: ssh://git@100.126.215.60:222/brainfogz/omni-pipeline.git\n"
         "      docker_volumes:\n"
         "        - /var/lib/nexus/repos/omni-pipeline.git:/repo/omni-pipeline.git:ro\n"
         "      repo: omni-pipeline\n"
@@ -141,7 +143,10 @@ def test_build_kanban_policy_injects_board_skills_volumes_and_repo(tmp_path, mon
 
     assert "omni-cs-sandbox-workflow" in kctx["skills"]
     assert kctx["repo"] == "omni-pipeline"
+    assert kctx["git_url"] == "ssh://git@100.126.215.60:222/brainfogz/omni-pipeline.git"
     assert kctx["allowed_repos"] == ["omni-pipeline"]
+    assert term["TERMINAL_DOCKER_IMAGE"] == "nexus-python:latest"
+    assert term["TERMINAL_DOCKER_IMAGE_PINNED"] == "1"
     assert json.loads(term["TERMINAL_DOCKER_VOLUMES"]) == [
         "/var/lib/nexus/repos/omni-pipeline.git:/repo/omni-pipeline.git:ro"
     ]
