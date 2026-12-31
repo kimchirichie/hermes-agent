@@ -48,8 +48,15 @@ def build_kanban_policy(connection, params, config):
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
-            from hermes_cli.kanban_board_defaults import merge_docker_volumes, merge_skills, resolve_board_defaults
-            board_defaults = resolve_board_defaults(board, task.assignee, config=config)
+            from hermes_cli.kanban_board_defaults import (
+                format_allowed_repos_env,
+                merge_docker_volumes,
+                merge_skills,
+                resolve_board_defaults,
+            )
+            board_defaults = resolve_board_defaults(
+                board, task.assignee, task_repos=task.repos, config=config
+            )
             if board_defaults.skills:
                 skills = merge_skills(skills, board_defaults.skills)
     except (ValueError, OSError, sqlite3.Error) as exc:
@@ -57,8 +64,10 @@ def build_kanban_policy(connection, params, config):
     cwd = task.workspace_path
     private = {}
     policy = kanban_launch_policy(task, cwd, config, private)
-    if board_defaults.docker_volumes or board_defaults.docker_image:
+    if board_defaults.docker_volumes or board_defaults.docker_image or board_defaults.terminal_backend:
         terminal = json.loads(policy.terminal_json)
+        if board_defaults.terminal_backend:
+            terminal['TERMINAL_ENV'] = board_defaults.terminal_backend
         if board_defaults.docker_volumes:
             terminal['TERMINAL_DOCKER_VOLUMES'] = merge_docker_volumes(
                 terminal.get('TERMINAL_DOCKER_VOLUMES'), board_defaults.docker_volumes
@@ -76,8 +85,10 @@ def build_kanban_policy(connection, params, config):
         context['repo'] = board_defaults.repo
     if board_defaults.git_url:
         context['git_url'] = board_defaults.git_url
-    if board_defaults.allowed_repos:
+    allowed_repos_env = format_allowed_repos_env(board_defaults)
+    if allowed_repos_env is not None:
         context['allowed_repos'] = list(board_defaults.allowed_repos)
+        context['allowed_repos_env'] = allowed_repos_env
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
@@ -206,7 +217,9 @@ def bind_worker_context(frame):
                        ('HERMES_KANBAN_GIT_URL', context.get('git_url'))):
         if value:
             env[key] = value
-    if context.get('allowed_repos'):
+    if context.get('allowed_repos_env') is not None:
+        env['HERMES_KANBAN_ALLOWED_REPOS'] = str(context['allowed_repos_env'])
+    elif context.get('allowed_repos'):
         env['HERMES_KANBAN_ALLOWED_REPOS'] = ','.join(str(r) for r in context['allowed_repos'] if r)
     if context['goal_mode']:
         env['HERMES_KANBAN_GOAL_MODE'] = '1'

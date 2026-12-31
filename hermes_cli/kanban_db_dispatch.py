@@ -2619,7 +2619,7 @@ def _dispatch_lane_task(
         # worker's system prompt via KANBAN_GUIDANCE.
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
     from hermes_cli.kanban_board_defaults import merge_skills, resolve_board_defaults
-    _board_defaults = resolve_board_defaults(board, claimed.assignee)
+    _board_defaults = resolve_board_defaults(board, claimed.assignee, task_repos=claimed.repos)
     if _board_defaults.skills:
         claimed.skills = merge_skills(claimed.skills, _board_defaults.skills)
     try:
@@ -3315,9 +3315,15 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # DB / workspaces env vars.
     board_slug = _kb._normalize_board_slug(board) or _kb.get_current_board()
     env["HERMES_KANBAN_BOARD"] = board_slug
-    # Board-scoped defaults (Nexus bare-repo mount + repo lock) for shared worker/reviewer profiles.
-    from hermes_cli.kanban_board_defaults import merge_docker_volumes, resolve_board_defaults
-    _spawn_defaults = resolve_board_defaults(board_slug, profile_arg)
+    # Board-scoped & per-card resource grants (Nexus bare-repo mounts + repo fence).
+    from hermes_cli.kanban_board_defaults import (
+        format_allowed_repos_env,
+        merge_docker_volumes,
+        resolve_board_defaults,
+    )
+    _spawn_defaults = resolve_board_defaults(board_slug, profile_arg, task_repos=task.repos)
+    if _spawn_defaults.terminal_backend:
+        env["TERMINAL_ENV"] = _spawn_defaults.terminal_backend
     if _spawn_defaults.docker_volumes:
         env["TERMINAL_DOCKER_VOLUMES"] = merge_docker_volumes(
             env.get("TERMINAL_DOCKER_VOLUMES"), _spawn_defaults.docker_volumes
@@ -3329,8 +3335,9 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         env["HERMES_KANBAN_REPO"] = _spawn_defaults.repo
     if _spawn_defaults.git_url:
         env["HERMES_KANBAN_GIT_URL"] = _spawn_defaults.git_url
-    if _spawn_defaults.allowed_repos:
-        env["HERMES_KANBAN_ALLOWED_REPOS"] = ",".join(_spawn_defaults.allowed_repos)
+    _allowed_repos_env = format_allowed_repos_env(_spawn_defaults)
+    if _allowed_repos_env is not None:
+        env["HERMES_KANBAN_ALLOWED_REPOS"] = _allowed_repos_env
     # kanban_comment reads HERMES_PROFILE for its default author; `-p` alone
     # doesn't set the env var.
     env["HERMES_PROFILE"] = profile_arg

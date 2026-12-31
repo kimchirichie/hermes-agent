@@ -188,6 +188,11 @@ _SPECS = [
              help="Skill to force-load into the worker (repeatable). The kanban "
                   "lifecycle is already injected automatically. Example: --skill "
                   "translation --skill github-code-review"),
+        _arg("--repo", action="append", default=None, dest="repos",
+             help="Repository catalog slug to grant this card (repeatable). "
+                  "Omit for board defaults; use --no-repos to mount zero repos."),
+        _arg("--no-repos", action="store_true", dest="no_repos",
+             help="Explicitly grant zero repositories (isolated non-repo sandbox)."),
         _arg("--max-retries", type=int, metavar="N",
              help="Per-task override for the consecutive-failure "
                   f"circuit breaker. Trip on the Nth failure — e.g. --max-retries 1 blocks on the "

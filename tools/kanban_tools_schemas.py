@@ -557,6 +557,20 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "assignee's profile."
             ),
         },
+        "repos": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Repository catalog slugs to mount read-only into the "
+                "isolated worker/reviewer container and allow for Git "
+                "token minting. Omit to use the board's default repos "
+                "(empty on flexible boards like default/personal); pass "
+                "[] to explicitly run with zero repos visible; pass "
+                "['omni-pipeline'] or multiple slugs on flexible boards "
+                "to grant per-card visibility. Business boards refuse "
+                "repos outside their board allowlist."
+            ),
+        },
         "goal_mode": {**_prop("boolean", (
                 "Run the dispatched worker in a goal loop. When true, "
                 "after each turn an auxiliary judge checks the worker's "
