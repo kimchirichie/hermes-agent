@@ -48,16 +48,30 @@ def build_kanban_policy(connection, params, config):
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
+            from hermes_cli.kanban_board_defaults import merge_docker_volumes, merge_skills, resolve_board_defaults
+            board_defaults = resolve_board_defaults(board, task.assignee, config=config)
+            if board_defaults.skills:
+                skills = merge_skills(skills, board_defaults.skills)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
     private = {}
     policy = kanban_launch_policy(task, cwd, config, private)
+    if board_defaults.docker_volumes:
+        terminal = json.loads(policy.terminal_json)
+        terminal['TERMINAL_DOCKER_VOLUMES'] = merge_docker_volumes(
+            terminal.get('TERMINAL_DOCKER_VOLUMES'), board_defaults.docker_volumes
+        )
+        policy = replace(policy, terminal_json=json.dumps(terminal))
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
+    if board_defaults.repo:
+        context['repo'] = board_defaults.repo
+    if board_defaults.allowed_repos:
+        context['allowed_repos'] = list(board_defaults.allowed_repos)
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
@@ -181,9 +195,12 @@ def bind_worker_context(frame):
         'HERMES_KANBAN_CLAIM_LOCK': context['claim_lock'], 'HERMES_KANBAN_WORKSPACE': context['workspace'],
         'HERMES_KANBAN_WORKSPACES_ROOT': context['workspaces_root'], 'HERMES_PROFILE': context['profile'],
         'HERMES_SESSION_SOURCE': 'kanban'}
-    for key, value in (('HERMES_KANBAN_BRANCH', context['branch']), ('HERMES_TENANT', context['tenant'])):
+    for key, value in (('HERMES_KANBAN_BRANCH', context['branch']), ('HERMES_TENANT', context['tenant']),
+                       ('HERMES_KANBAN_REPO', context.get('repo'))):
         if value:
             env[key] = value
+    if context.get('allowed_repos'):
+        env['HERMES_KANBAN_ALLOWED_REPOS'] = ','.join(str(r) for r in context['allowed_repos'] if r)
     if context['goal_mode']:
         env['HERMES_KANBAN_GOAL_MODE'] = '1'
     from hermes_cli.kanban_db_dispatch import _worker_terminal_timeout_env
