@@ -1,6 +1,7 @@
 """Task graph initialization and atomic decomposition persistence."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from typing import Any, Optional
@@ -134,7 +135,7 @@ def decompose_triage_task(
     now = int(time.time())
     with write_txn(conn):
         root_row = conn.execute(
-            "SELECT id, status, tenant, workspace_kind, workspace_path "
+            "SELECT id, status, tenant, workspace_kind, workspace_path, repos "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if root_row is None or root_row["status"] != "triage" or (not allow_loop_parked and is_loop_parked(conn, task_id)):
@@ -199,8 +200,22 @@ def _insert_decomposed_child(
     the root's.
     """
     from hermes_cli.kanban_db import (
-        _new_task_id, _canonical_assignee, _append_event,
+        _new_task_id, _canonical_assignee, _append_event, _normalize_task_repos,
     )
+
+    # Repo grant: a child that names its own repos wins (an explicit [] means
+    # zero repos); otherwise inherit the root's stored JSON verbatim. On a
+    # flexible per-card board (repos=[], allow_card_repos=true) a child left
+    # with NULL would dispatch fenced to HERMES_KANBAN_ALLOWED_REPOS=__none__
+    # and could not mount /repo or mint a GitHub token.
+    child_repos = child.get("repos")
+    if child_repos is None:
+        child_repos_json = root_row["repos"]
+    else:
+        normalized_repos = _normalize_task_repos(child_repos)
+        child_repos_json = (
+            json.dumps(normalized_repos) if normalized_repos is not None else None
+        )
 
     root_ws_kind = root_row["workspace_kind"] or "scratch"
     child_ws_kind = child.get("workspace_kind") or root_ws_kind
@@ -217,12 +232,12 @@ def _insert_decomposed_child(
     conn.execute(
         "INSERT INTO tasks "
         "(id, title, body, assignee, status, workspace_kind, "
-        " workspace_path, tenant, created_at, created_by) "
-        "VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?)",
+        " workspace_path, tenant, created_at, created_by, repos) "
+        "VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?)",
         (
             new_id, child["title"].strip(), body if isinstance(body, str) else None,
             _canonical_assignee(child.get("assignee")), child_ws_kind, child_ws_path,
-            root_row["tenant"], now, (author or "decomposer"),
+            root_row["tenant"], now, (author or "decomposer"), child_repos_json,
         ),
     )
     _append_event(
